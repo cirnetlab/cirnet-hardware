@@ -1,5 +1,9 @@
-use super::{SimError, physical::Physical};
-use cirnet_contracts_native::{circuit_graph::CircuitGraphV13, validation::Registry, wire_json};
+use super::{SimError, native_models::NativeModels, physical::Physical};
+use cirnet_contracts_native::{
+    circuit_graph::{CircuitGraphV13, Instance, Provenance},
+    validation::Registry,
+    wire_json,
+};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -28,6 +32,7 @@ pub(super) struct Catalog {
     parts: HashMap<String, Value>,
     signals: HashMap<String, Value>,
     contacts: HashMap<String, HashMap<String, String>>,
+    native_models: NativeModels,
 }
 
 impl Catalog {
@@ -96,7 +101,51 @@ impl Catalog {
             parts,
             signals,
             contacts,
+            native_models: NativeModels::default(),
         })
+    }
+
+    pub(super) fn load_native_models(&mut self, path: &Path, digest: &str) -> Result<(), String> {
+        let selection = NativeModels::load(path, digest)?;
+        for model in selection.models() {
+            let descriptor = self
+                .signals
+                .get(&model.kind)
+                .filter(|descriptor| {
+                    descriptor["execution"] == "DIGITAL" && !self.parts.contains_key(&model.kind)
+                })
+                .ok_or_else(|| {
+                    format!("Native binding selects unsupported model {}", model.kind)
+                })?;
+            let ports = array(&descriptor["ports"]);
+            let module = Module {
+                id: "binding",
+                kind: &model.kind,
+                raw: &Value::Null,
+                properties: &Value::Null,
+                part: None,
+                model_ports: Some(&model.ports),
+            };
+            let mut builder = Builder::default();
+            builder
+                .module(&module, false)
+                .map_err(|_| format!("Native binding selects unsupported model {}", model.kind))?;
+            if ports.len() != model.ports.len()
+                || ports.iter().any(|port| {
+                    !port["id"].as_str().is_some_and(|id| {
+                        model.ports.contains_key(id)
+                            && builder.ports.direction(&module.pin(id)).is_some()
+                    })
+                })
+            {
+                return Err(format!(
+                    "Native binding must cover the model ports of {}",
+                    model.kind
+                ));
+            }
+        }
+        self.native_models = selection;
+        Ok(())
     }
 
     fn classify(&self, modules: &[Module<'_>]) -> Result<(), SimError> {
@@ -193,6 +242,7 @@ pub(super) struct Module<'a> {
     pub(super) raw: &'a Value,
     properties: &'a Value,
     pub(super) part: Option<&'a Value>,
+    model_ports: Option<&'a BTreeMap<String, String>>,
 }
 
 impl Module<'_> {
@@ -227,6 +277,10 @@ impl Module<'_> {
     }
 
     pub(super) fn pin(&self, name: &str) -> String {
+        let name = self
+            .model_ports
+            .and_then(|ports| ports.get(name))
+            .map_or(name, String::as_str);
         format!("{}.{name}", self.id)
     }
 }
@@ -683,6 +737,7 @@ pub(super) fn compile(
                 raw,
                 properties: &raw["properties"],
                 part: catalog.parts.get(kind),
+                model_ports: None,
             })
         })
         .collect::<Result<_, _>>()?;
@@ -737,11 +792,23 @@ fn compile_logical(graph: &Value, catalog: &Catalog) -> Result<Plan, SimError> {
         return Err(SimError::GraphLimit);
     }
     let graph = CircuitGraphV13::from_value(graph.clone()).map_err(|_| SimError::Unexecutable)?;
-    if graph.physical.is_some()
-        || graph.memory.iter().flatten().next().is_some()
-        || graph.controls.iter().flatten().next().is_some()
-    {
-        return Err(SimError::Unexecutable);
+    let libraries = match &graph.provenance {
+        Provenance::Native { resources, .. } => Some(
+            resources
+                .iter()
+                .filter(|resource| resource.kind == "library")
+                .map(|resource| resource.id.as_str())
+                .collect::<HashSet<_>>(),
+        ),
+        Provenance::Legacy { .. } => None,
+    };
+    let native = libraries.is_some();
+    if graph.physical.is_some() || graph.memory.iter().flatten().next().is_some() {
+        return Err(if native {
+            SimError::UnsupportedGraphFeature
+        } else {
+            SimError::Unexecutable
+        });
     }
     if let Some(presentation) = &graph.presentation_json {
         let value =
@@ -754,61 +821,93 @@ fn compile_logical(graph: &Value, catalog: &Catalog) -> Result<Plan, SimError> {
         }
     }
 
+    let mut controls = HashMap::new();
+    for setting in graph.controls.iter().flatten() {
+        if !native
+            || setting.id != "state"
+            || controls
+                .insert(setting.instance.as_str(), setting.value.as_str())
+                .is_some()
+        {
+            return Err(if native {
+                SimError::UnsupportedGraphFeature
+            } else {
+                SimError::Unexecutable
+            });
+        }
+    }
     let mut builder = Builder::default();
     let mut declared = HashSet::new();
+    let mut clock_ports = HashSet::new();
     for instance in &graph.instances {
-        let kind = instance
-            .component
-            .type_id
-            .as_deref()
-            .ok_or(SimError::Unexecutable)?;
+        let bound = if let Some(libraries) = &libraries {
+            if instance
+                .component
+                .library
+                .as_ref()
+                .is_none_or(|library| !libraries.contains(library.id.as_str()))
+            {
+                return Err(SimError::UnboundModel);
+            }
+            Some(catalog.native_models.resolve(&instance.component)?)
+        } else {
+            None
+        };
+        let kind = if let Some(model) = bound {
+            model.kind.as_str()
+        } else {
+            instance
+                .component
+                .type_id
+                .as_deref()
+                .ok_or(SimError::Unexecutable)?
+        };
         let descriptor = catalog.signals.get(kind).ok_or(SimError::Unexecutable)?;
+        if native && instance.id.contains('.') {
+            return Err(SimError::UnsupportedGraphFeature);
+        }
         if instance.id.contains('.')
             || catalog.parts.contains_key(kind)
             || !matches!(descriptor["execution"].as_str(), Some("DIGITAL" | "VISUAL"))
-            || instance.parameters.iter().flatten().next().is_some()
         {
             return Err(SimError::Unexecutable);
         }
-        let properties = match &instance.properties_json {
-            Some(encoded) => {
-                let value = wire_json::parse_unique(encoded.as_bytes())
-                    .map_err(|_| SimError::Unexecutable)?;
-                if !value.is_object() {
-                    return Err(SimError::Unexecutable);
-                }
-                value
-            }
-            None => Value::Null,
+        let settings = if native {
+            native_settings(instance, kind, controls.get(instance.id.as_str()).copied())?
+        } else {
+            migrated_settings(instance)?
         };
-        // The frozen migration retains the original module's property
-        // envelope, including physical descriptors that need separate binding.
-        let settings = &properties["properties"];
-        if properties.get("mount").is_some()
-            || properties.get("physicalDescriptor").is_some()
-            || properties
-                .get("signal_domains")
-                .is_some_and(|domains| domains["version"] != "1.0")
-            || !settings.is_null() && !settings.is_object()
-        {
-            return Err(SimError::Unexecutable);
-        }
         let module = Module {
             id: &instance.id,
             kind,
             raw: &Value::Null,
-            properties: settings,
+            properties: &settings,
             part: None,
+            model_ports: bound.map(|model| &model.ports),
         };
         builder.module(&module, false)?;
+        if bound.is_some_and(|model| model.ports.len() != instance.ports.len()) {
+            return Err(SimError::UnsupportedGraphFeature);
+        }
         for port in &instance.ports {
-            let endpoint = module.pin(&port.id);
+            let endpoint = format!("{}.{}", instance.id, port.id);
             let modeled = array(&descriptor["ports"])
                 .iter()
-                .find(|modeled| modeled["id"] == port.id)
+                .find(|modeled| {
+                    modeled["id"]
+                        .as_str()
+                        .is_some_and(|id| module.pin(id) == endpoint)
+                })
                 .ok_or(SimError::Unexecutable)?;
             if builder.ports.direction(&endpoint).is_none()
                 || port.width.is_some_and(|width| width != 1)
+                || native
+                    && (port.width != Some(1)
+                        || port
+                            .direction
+                            .as_deref()
+                            .is_none_or(|direction| direction == "unspecified")
+                        || port.domain.is_none())
                 || port.direction.as_deref().is_some_and(|direction| {
                     direction != "unspecified" && modeled["direction"] != direction
                 })
@@ -820,20 +919,40 @@ fn compile_logical(graph: &Value, catalog: &Catalog) -> Result<Plan, SimError> {
             {
                 return Err(SimError::Unexecutable);
             }
+            if native && modeled["domain"] == "CLOCK" {
+                clock_ports.insert(endpoint.clone());
+            }
             declared.insert(endpoint);
         }
     }
+    let connected_inputs: HashSet<_> = graph
+        .nets
+        .iter()
+        .filter(|net| net.terminals.len() > 1)
+        .flat_map(|net| net.terminals.iter())
+        .map(|terminal| (&terminal.instance, &terminal.port))
+        .collect();
     for input in graph.inputs.iter().flatten() {
         let endpoint = format!("{}.{}", input.instance, input.id);
-        let level = builder
-            .sources
-            .get_mut(&endpoint)
-            .ok_or(SimError::Unexecutable)?;
-        *level = match input.value.as_str() {
+        let level = match input.value.as_str() {
             "0" => 0,
             "1" => 1,
+            _ if native => return Err(SimError::UnsupportedGraphFeature),
             _ => return Err(SimError::Unexecutable),
         };
+        if native {
+            if builder.ports.direction(&endpoint) != Some(Direction::Input)
+                || connected_inputs.contains(&(&input.instance, &input.id))
+            {
+                return Err(SimError::UnsupportedGraphFeature);
+            }
+            builder.sources.insert(endpoint, level);
+        } else {
+            *builder
+                .sources
+                .get_mut(&endpoint)
+                .ok_or(SimError::Unexecutable)? = level;
+        }
     }
 
     // Terminal membership is authoritative. Schematic geometry and optional
@@ -848,6 +967,18 @@ fn compile_logical(graph: &Value, catalog: &Catalog) -> Result<Plan, SimError> {
             .into_iter()
             .map(|terminal| format!("{}.{}", terminal.instance, terminal.port))
             .collect();
+        if native
+            && group.iter().any(|endpoint| match net.domain.as_deref() {
+                Some("digital") => clock_ports.contains(endpoint),
+                Some("clock") => {
+                    builder.ports.direction(endpoint) == Some(Direction::Output)
+                        && !clock_ports.contains(endpoint)
+                }
+                _ => false,
+            })
+        {
+            return Err(SimError::UnsupportedGraphFeature);
+        }
         group.sort();
         groups.push(group);
     }
@@ -859,6 +990,111 @@ fn compile_logical(graph: &Value, catalog: &Catalog) -> Result<Plan, SimError> {
     plan.clocks.retain(|clock| declared.contains(&clock.name));
     plan.probes.retain(|endpoint| declared.contains(endpoint));
     Ok(plan)
+}
+
+fn migrated_settings(instance: &Instance) -> Result<Value, SimError> {
+    if instance.parameters.iter().flatten().next().is_some() {
+        return Err(SimError::Unexecutable);
+    }
+    let Some(encoded) = &instance.properties_json else {
+        return Ok(Value::Null);
+    };
+    // Frozen migration retains the original module envelope and its properties.
+    let mut properties =
+        wire_json::parse_unique(encoded.as_bytes()).map_err(|_| SimError::Unexecutable)?;
+    if !properties.is_object()
+        || properties.get("mount").is_some()
+        || properties.get("physicalDescriptor").is_some()
+        || properties
+            .get("signal_domains")
+            .is_some_and(|domains| domains["version"] != "1.0")
+        || !properties["properties"].is_null() && !properties["properties"].is_object()
+    {
+        return Err(SimError::Unexecutable);
+    }
+    Ok(properties["properties"].take())
+}
+
+fn native_settings(
+    instance: &Instance,
+    kind: &str,
+    state: Option<&str>,
+) -> Result<Value, SimError> {
+    let mut settings = json!({});
+    if let Some(state) = state {
+        if !matches!(kind, "DIGITAL_SWITCH" | "DIGITAL_INPUT" | "INPUT") {
+            return Err(SimError::UnsupportedGraphFeature);
+        }
+        settings["value"] = match state {
+            "0" => json!(0),
+            "1" => json!(1),
+            _ => return Err(SimError::UnsupportedGraphFeature),
+        };
+    }
+    for parameter in instance.parameters.iter().flatten() {
+        if parameter.tolerance_ppm.unwrap_or_default() != 0 {
+            return Err(SimError::UnsupportedGraphFeature);
+        }
+        match (kind, parameter.id.as_str(), parameter.unit.as_str()) {
+            ("AND" | "OR" | "XOR" | "NOT" | "74HC08", "delay", "second") => {
+                settings["delay_ns"] = json!(
+                    exact_scaled_integer(&parameter.value, 9)
+                        .filter(|delay| *delay <= 1_000_000_000)
+                        .ok_or(SimError::UnsupportedGraphFeature)?
+                );
+            }
+            ("CLOCK", "frequency", "hertz") => {
+                settings["frequency_hz"] = json!(
+                    exact_scaled_integer(&parameter.value, 0)
+                        .filter(|frequency| (1..=500_000_000).contains(frequency))
+                        .filter(|frequency| 1_000_000_000 % frequency == 0)
+                        .ok_or(SimError::UnsupportedGraphFeature)?
+                );
+            }
+            _ => return Err(SimError::UnsupportedGraphFeature),
+        }
+    }
+    Ok(settings)
+}
+
+// Model timing accepts only exact, nonnegative integral hertz or nanoseconds.
+fn exact_scaled_integer(value: &str, scale: i32) -> Option<u64> {
+    let (mantissa, exponent) = match value.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, exponent.parse::<i32>().ok()?),
+        None => (value, 0),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    if whole.is_empty()
+        || !whole
+            .bytes()
+            .chain(fraction.bytes())
+            .all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    let digits = format!("{whole}{fraction}");
+    let significant = digits.trim_start_matches('0');
+    if significant.is_empty() {
+        return Some(0);
+    }
+    let power = scale
+        .checked_add(exponent)?
+        .checked_sub(i32::try_from(fraction.len()).ok()?)?;
+    if power < 0 {
+        let split = significant
+            .len()
+            .checked_sub(usize::try_from(power.unsigned_abs()).ok()?)?;
+        let (integer, remainder) = significant.split_at(split);
+        return remainder
+            .bytes()
+            .all(|byte| byte == b'0')
+            .then(|| integer.parse().ok())
+            .flatten();
+    }
+    significant
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(10u64.checked_pow(power.unsigned_abs())?)
 }
 
 fn finish_plan(

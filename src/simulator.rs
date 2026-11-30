@@ -1,6 +1,7 @@
 //! Supervise the pinned CNP1/CNP2 Simulator process on private pipes.
 
 mod compiler;
+mod native_models;
 mod physical;
 mod process;
 mod protocol;
@@ -37,6 +38,8 @@ pub enum SimError {
     EventLimit,
     GraphLimit,
     MixedSignalUnavailable,
+    UnboundModel,
+    UnsupportedGraphFeature,
     NotImplemented,
     ProtocolMismatch,
     ResourceConflict,
@@ -57,6 +60,8 @@ impl SimError {
             Self::EventLimit => "EVENT_LIMIT",
             Self::GraphLimit => "GRAPH_LIMIT",
             Self::MixedSignalUnavailable => "MIXED_SIGNAL_UNAVAILABLE",
+            Self::UnboundModel => "UNBOUND_NATIVE_MODEL",
+            Self::UnsupportedGraphFeature => "UNSUPPORTED_GRAPH_FEATURE",
             Self::NotImplemented => "NOT_IMPLEMENTED",
             Self::ProtocolMismatch => "PROTOCOL_MISMATCH",
             Self::ResourceConflict => "RESOURCE_CONFLICT",
@@ -118,6 +123,12 @@ impl Simulator {
             preview: Pool::new(1),
             closed: AtomicBool::new(false),
         })
+    }
+
+    pub fn with_native_model_bindings(mut self, path: &Path, sha256: &str) -> Result<Self, String> {
+        self.catalog.load_native_models(path, sha256)?;
+        self.identity = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        Ok(self)
     }
 
     fn compile_for(&self, graph: &Value, preview: bool) -> Result<CompiledPlan, SimError> {

@@ -69,13 +69,15 @@ def target(experiment, station=VIRTUAL):
     return pb.Target(station_id=station, experiment_id=experiment)
 
 
-def prepare(client, context, *, graph=GRAPH, capture=CAPTURE, analyzer_node="L.IN"):
+def prepare(client, context, *, graph=GRAPH, capture=CAPTURE, analyzer_node="L.IN", vectors=()):
+    design_bytes = graph if isinstance(graph, bytes) else json.dumps(graph).encode("utf-8")
     fields = {
         "schema_version": "1.0",
         "station_id": context.station_id,
         "experiment_id": context.experiment_id,
         "power_policy": {"profile_id": "virtual-1.0", "guarded": True},
         "capture_config": capture,
+        "test_vectors": list(vectors),
         "runtime_safety_policy": {"profile_id": "virtual-1.0", "watchdog_required": True},
     }
     if analyzer_node is not None:
@@ -89,7 +91,7 @@ def prepare(client, context, *, graph=GRAPH, capture=CAPTURE, analyzer_node="L.I
     operations = (
         ("EnterSafeState", context),
         ("ConfigureVirtualCircuit", pb.ConfigureVirtualRequest(
-            target=context, design_graph_json=json.dumps(graph).encode("utf-8"))),
+            target=context, design_graph_json=design_bytes)),
         ("PrepareExecution", pb.PrepareExecutionRequest(
             target=context, plan=plan, decision=pb.ExecutionDecision(
                 schema_version="1.0", decision="RUN_NORMAL"))),
@@ -213,6 +215,92 @@ def test_canonical_graph_runs_on_the_virtual_station(tmp_path):
         prepare(client, context, graph=graph)
         start_and_capture(client, context)
         assert_safe(client.call("StopExecution", context))
+
+
+def test_native_library_bindings_drive_the_real_worker(tmp_path, monkeypatch):
+    fixtures = Path(__file__).with_name("fixtures")
+    binding_path = fixtures / "native-model-bindings.json"
+    graph_bytes = (fixtures / "native-and-v1.3.json").read_bytes()
+    monkeypatch.setenv("CIRNET_SIM_NATIVE_BINDINGS", str(binding_path))
+    monkeypatch.setenv("CIRNET_SIM_NATIVE_BINDINGS_SHA256", sha(binding_path))
+
+    context = target("native-model")
+    with native_server(tmp_path) as (channel, *_):
+        client = Client(channel)
+
+        def reject(changed, diagnostic):
+            reply = client.call("ConfigureVirtualCircuit", pb.ConfigureVirtualRequest(
+                target=context, design_graph_json=json.dumps(changed).encode("utf-8")))
+            assert not reply.accepted and reply.code == pb.UNEXECUTABLE
+            assert not reply.capture_payload
+            assert json.loads(reply.result_json)["diagnostic"] == diagnostic
+
+        for field, value in (("revision", "r2"), ("variant", "different")):
+            changed = json.loads(graph_bytes)
+            changed["instances"][0]["component"][field] = value
+            reject(changed, "UNBOUND_NATIVE_MODEL")
+        changed = json.loads(graph_bytes)
+        library = next(resource for resource in changed["provenance"]["resources"]
+                       if resource["kind"] == "library")
+        library["kind"] = "asset"
+        library.pop("schema_version", None)
+        reject(changed, "UNBOUND_NATIVE_MODEL")
+        changed = json.loads(graph_bytes)
+        clock = next(instance for instance in changed["instances"] if instance["id"] == "CLK")
+        clock["parameters"][0]["value"] = "400000000"
+        reject(changed, "UNSUPPORTED_GRAPH_FEATURE")
+        changed = json.loads(graph_bytes)
+        changed["inputs"].append({"instance": "G", "id": "left", "value": "1"})
+        reject(changed, "UNSUPPORTED_GRAPH_FEATURE")
+        changed = json.loads(graph_bytes)
+        changed["inputs"][0]["value"] = "2"
+        reject(changed, "UNSUPPORTED_GRAPH_FEATURE")
+        changed = json.loads(graph_bytes)
+        next(net for net in changed["nets"] if net["id"] == "clock")["domain"] = "digital"
+        reject(changed, "UNSUPPORTED_GRAPH_FEATURE")
+
+        prepare(
+            client, context, graph=graph_bytes, analyzer_node=None,
+            capture={"signals": ["L.sense", "CLK.tick", "SW1.q", "P.sense"], "duration_ns": 100},
+            vectors=[
+                {"time_ns": 20, "inputs": {"SW1.q": 0}},
+                {"time_ns": 40, "inputs": {"SW2.q": 1}},
+                {"time_ns": 60, "inputs": {"SW1.q": 1}},
+                {"time_ns": 80, "inputs": {"SW2.q": 0}},
+            ],
+        )
+        assert client.call("StartExecution", context).accepted
+        reply = client.call("ReadCapture", context)
+        assert reply.accepted and reply.code == pb.OK
+        decoded = decode_digital(reply.capture_payload)
+        assert decoded["duration_ns"] == 100
+
+        def samples(signal):
+            return [(row["time_ns"], row["value"])
+                    for row in decoded["samples"] if row["signal"] == signal]
+
+        assert samples("SW1.q") == [(0, 1), (20, 0), (60, 1)]
+        assert samples("P.sense") == [(0, 1)]
+        assert samples("L.sense") == [(0, "X"), (6, 0), (66, 1), (86, 0)]
+        assert samples("CLK.tick") == [(time, int(time % 20 == 10)) for time in range(0, 101, 10)]
+        print(f"Native AND NCAP samples={len(decoded['samples'])} sha256={sha256(reply.capture_payload).hexdigest()}")
+        assert_safe(client.call("StopExecution", context))
+        assert_no_capture(client, context)
+
+
+def test_startup_refuses_a_native_binding_digest_mismatch(tmp_path):
+    binary = selected("CIRNET_NATIVE_HARDWARE", "CIRNET_NATIVE_HARDWARE_SHA256")
+    binding = Path(__file__).with_name("fixtures") / "native-model-bindings.json"
+    env = {
+        **os.environ,
+        "CIRNET_SIM_NATIVE_BINDINGS": str(binding),
+        "CIRNET_SIM_NATIVE_BINDINGS_SHA256": "0" * 64,
+    }
+    result = subprocess.run([str(binary), "--listen", "127.0.0.1:0"],
+                            env=env, capture_output=True, text=True, timeout=10)
+    assert result.returncode != 0
+    assert "differ from the selected SHA-256" in result.stderr
+    assert "CIRNET_HARDWARE_READY" not in result.stdout
 
 
 def wait_for(predicate, deadline, message):

@@ -144,10 +144,24 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let worker = PathBuf::from(required("SIM_CPP_WORKER")?);
     let digest = required("SIM_CPP_WORKER_SHA256")?;
     let registry = Arc::new(Registry::load(&root)?);
-    let simulator = Arc::new(
-        Simulator::new(worker, &digest, slots, &root, registry.clone())
-            .map_err(|error| format!("Simulator startup failed: {}", error.code()))?,
-    );
+    let simulator = Simulator::new(worker, &digest, slots, &root, registry.clone())
+        .map_err(|error| format!("Simulator startup failed: {}", error.code()))?;
+    let simulator = match (
+        setting("SIM_NATIVE_BINDINGS"),
+        setting("SIM_NATIVE_BINDINGS_SHA256"),
+    ) {
+        (Some(path), Some(digest)) => {
+            simulator.with_native_model_bindings(&PathBuf::from(path), &digest)?
+        }
+        (None, None) => simulator,
+        _ => {
+            return Err(
+                "Select both CIRNET_SIM_NATIVE_BINDINGS and CIRNET_SIM_NATIVE_BINDINGS_SHA256"
+                    .into(),
+            );
+        }
+    };
+    let simulator = Arc::new(simulator);
     let hub = Arc::new(
         StationHub::new(simulator.clone(), registry, slots)
             .map_err(|error| format!("Hardware startup failed: {}", error.as_str_name()))?,

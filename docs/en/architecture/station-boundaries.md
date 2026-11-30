@@ -38,12 +38,21 @@ For a qualified physical station, Start requires authorization, a fresh safe res
 Digital NCAP bytes travel in `OperationReply.capture_payload`. The accompanying `result_json` contains metadata. Software tests, test drivers and RTL simulation do not certify electrical protection, a hardware ABI, real acquisition or timing.
 
 `ConfigureVirtualCircuit` accepts CircuitGraph 1.3 scalar digital and clock
-nets for the selected Simulator catalog's logical type IDs. Hardware validates
-the graph with the frozen Contracts DTO, resolves each net from its declared
-terminals, and compiles the existing CNP plan. An unbound native library
-identity, unsupported model, physical projection, or multiple digital drivers
-returns `UNEXECUTABLE`. The private physical Preview continues to use
-CircuitGraph 1.0–1.2.
+nets for the selected Simulator catalog's logical type IDs and explicitly
+bound native library components. Hardware validates the graph with the frozen
+Contracts DTO and compiles declared net terminals into the existing CNP plan.
+The binding covers the exact library ID, version and resource SHA-256,
+component ID and revision, variant, and a one-to-one port map. Runtime signal
+names use the authored instance and port IDs, with `.` reserved as the separator.
+
+The native digital profile supports switch `state` controls, initial levels
+for isolated scalar input terminals, gate `delay` in exact whole nanoseconds
+expressed in seconds, and clock `frequency` in hertz with a whole-nanosecond
+period. Configuration uses the [build and start guide](../guides/getting-started.md).
+An unknown native identity or unsupported graph feature returns `UNEXECUTABLE`
+with a private diagnostic. Physical projections, memory, unsupported models
+and multiple digital drivers remain outside this profile. The private physical
+Preview uses CircuitGraph 1.0–1.2.
 
 On Windows, the native service starts one hash-verified worker for the
 dedicated preview lane and checks an empty CNP exchange before reporting

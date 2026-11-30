@@ -1,6 +1,6 @@
 use crate::{
     pb::{self, ErrorCode as Code},
-    simulator::{CompiledPlan, Simulator},
+    simulator::{CompiledPlan, SimError, Simulator},
 };
 use cirnet_contracts_native::{capture, validation::Registry};
 use serde_json::{Map, Value, json};
@@ -411,11 +411,25 @@ impl StationHub {
         let simulator = self.simulator.clone();
         let compiled = spawn_blocking(move || {
             let _lane = lane;
-            simulator.compile(&graph).map_err(|_| Code::Unexecutable)
+            simulator.compile(&graph)
         })
         .await
-        .map_err(|_| Code::DriverError)??;
+        .map_err(|_| Code::DriverError)?;
         self.ensure_open()?;
+        let compiled = match compiled {
+            Ok(plan) => plan,
+            Err(error @ (SimError::UnboundModel | SimError::UnsupportedGraphFeature)) => {
+                return Ok(Outcome::new(
+                    false,
+                    Code::Unexecutable,
+                    "",
+                    json!({
+                        "accepted":false, "code":"UNEXECUTABLE", "diagnostic":error.code()
+                    }),
+                ));
+            }
+            Err(_) => return Err(Code::Unexecutable),
+        };
         let mut inner = lock(&session.state);
         inner.fence();
         inner.compiled = Some(compiled);
