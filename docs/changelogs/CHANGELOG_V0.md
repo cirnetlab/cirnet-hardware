@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+### Added
+
+- Compile validated CircuitGraph 1.3 scalar digital nets with selected catalog model IDs for virtual station execution.
+
 ### Changed
 
 - Standardize English major-version changelog navigation.

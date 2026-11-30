@@ -1,4 +1,4 @@
-use cirnet_contracts_native::{capture, validation::Registry};
+use cirnet_contracts_native::{capture, circuit_graph::migrate_legacy, validation::Registry};
 use cirnet_hardware_native::simulator::{SimError, Simulator};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -78,6 +78,122 @@ fn worker_preserves_digital_samples_and_exact_ncap() {
         format!("{:x}", Sha256::digest(ncap)),
         "a7d9fbe031939f9cdbf60f0f626b325beac173d9e720eb968fc62d9b83314010"
     );
+    simulator.shutdown().unwrap();
+}
+
+fn canonical_and_graph() -> Value {
+    let contracts = PathBuf::from(std::env::var_os("CIRNET_CONTRACTS_ROOT").unwrap());
+    let registry = Registry::load(&contracts).unwrap();
+    let original = json!({
+        "schema_version": "1.0",
+        "circuit_id": "canonical-and",
+        "modules": [
+            {"id":"SW1","type":"DIGITAL_SWITCH","properties":{"state":true}},
+            {"id":"SW2","type":"DIGITAL_SWITCH","properties":{"state":true}},
+            {"id":"U1","type":"74HC08","properties":{"delay_ns":6}},
+            {"id":"LED1","type":"LED"}
+        ],
+        "connections": [
+            {"source":"SW1.OUT","destination":"U1.A1"},
+            {"source":"SW2.OUT","destination":"U1.B1"},
+            {"source":"U1.Y1","destination":"LED1.IN"},
+        ]
+    });
+    let original = serde_json::to_vec(&original).unwrap();
+    let mut graph = migrate_legacy(&registry, &original).unwrap().graph;
+    for net in &mut graph.nets {
+        net.directed_edges = None;
+        net.terminals.reverse();
+    }
+    let mut graph = serde_json::to_value(graph).unwrap();
+    graph["inputs"] = json!([{"instance":"SW2","id":"OUT","value":"0"}]);
+    graph
+}
+
+#[test]
+#[ignore = "requires the pinned Contracts resources and worker"]
+fn canonical_nets_drive_the_existing_worker_and_capture() {
+    let simulator = simulator();
+    let graph = canonical_and_graph();
+    let plan = simulator.compile(&graph).unwrap();
+    assert!(plan.has_endpoint("U1.Y1"));
+    assert!(!plan.has_endpoint("U1.Y2"));
+    let output = simulator
+        .execute(
+            &plan,
+            &json!({"signals":["SW1.OUT","SW2.OUT","LED1.IN"],"duration_ns":100}),
+            &json!([
+                {"time_ns":20,"inputs":{"SW1.OUT":0}},
+                {"time_ns":40,"inputs":{"SW2.OUT":1}},
+                {"time_ns":60,"inputs":{"SW1.OUT":1}},
+                {"time_ns":80,"inputs":{"SW2.OUT":0}}
+            ]),
+            &Value::Null,
+            &Value::Null,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+    let samples = output["samples"].as_array().unwrap();
+    assert!(samples.contains(&json!({"signal":"SW1.OUT","time_ns":0,"value":1})));
+    assert!(samples.contains(&json!({"signal":"SW2.OUT","time_ns":0,"value":0})));
+    let observed: Vec<_> = samples
+        .iter()
+        .filter(|row| row["signal"] == "LED1.IN")
+        .cloned()
+        .collect();
+    assert_eq!(
+        observed,
+        json!([
+            {"signal":"LED1.IN","time_ns":0,"value":"X"},
+            {"signal":"LED1.IN","time_ns":6,"value":0},
+            {"signal":"LED1.IN","time_ns":66,"value":1},
+            {"signal":"LED1.IN","time_ns":86,"value":0},
+        ])
+        .as_array()
+        .unwrap()
+        .as_slice()
+    );
+    let capture = capture::encode_digital(&output["samples"], &output["duration_ns"]).unwrap();
+    let decoded = capture::decode_digital(&capture).unwrap();
+    assert_eq!(decoded["samples"], output["samples"]);
+    simulator.shutdown().unwrap();
+}
+
+#[test]
+#[ignore = "requires the pinned Contracts resources and worker"]
+fn canonical_runtime_rejects_graphs_without_supported_bindings() {
+    let simulator = simulator();
+    let graph = canonical_and_graph();
+    let mut dangling = graph.clone();
+    dangling["nets"][0]["terminals"][0]["port"] = json!("missing");
+    let mut wide = graph.clone();
+    wide["instances"][0]["ports"][0]["width"] = json!(2);
+    let mut analog = graph.clone();
+    analog["nets"][0]["domain"] = json!("analog");
+    let mut contention = graph.clone();
+    for net in contention["nets"].as_array_mut().unwrap() {
+        let terminals = net["terminals"].as_array_mut().unwrap();
+        if terminals
+            .iter()
+            .any(|terminal| terminal["instance"] == "SW1")
+        {
+            terminals.push(json!({"instance":"SW2","port":"OUT"}));
+        } else {
+            terminals.retain(|terminal| terminal["instance"] != "SW2");
+        }
+    }
+    assert!(matches!(
+        simulator.preview(&graph),
+        Err(SimError::Unexecutable)
+    ));
+    let mut unsupported = graph;
+    unsupported["instances"][0]["component"]["type_id"] = json!("unmapped-switch");
+    for invalid in [dangling, wide, analog, contention, unsupported] {
+        assert!(matches!(
+            simulator.compile(&invalid),
+            Err(SimError::Unexecutable)
+        ));
+    }
     simulator.shutdown().unwrap();
 }
 

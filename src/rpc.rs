@@ -207,6 +207,13 @@ impl canonical::hardware_service_server::HardwareService for HardwareRpc {
     ) -> Result<Response<pb::OperationReply>, Status> {
         let request = request.into_inner();
         let graph = wire_json::parse(&request.design_graph_json)
+            .and_then(|graph| {
+                if graph["schema_version"] == "1.3" {
+                    wire_json::parse_unique(&request.design_graph_json)
+                } else {
+                    Ok(graph)
+                }
+            })
             .map_err(|_| pb::ErrorCode::InvalidConfiguration);
         self.execute(
             request.target.unwrap_or_default(),

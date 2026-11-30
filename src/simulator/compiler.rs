@@ -1,5 +1,5 @@
 use super::{SimError, physical::Physical};
-use cirnet_contracts_native::{validation::Registry, wire_json};
+use cirnet_contracts_native::{circuit_graph::CircuitGraphV13, validation::Registry, wire_json};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -20,6 +20,9 @@ const VISUAL: &[&str] = &[
     "ANNOTATION",
     "LABEL",
 ];
+const MAX_INSTANCES: usize = 2_000;
+const MAX_CONNECTIONS: usize = 10_000;
+const MAX_LOGICAL_PORTS: usize = 20_000;
 
 pub(super) struct Catalog {
     parts: HashMap<String, Value>,
@@ -188,12 +191,13 @@ pub(super) struct Module<'a> {
     pub(super) id: &'a str,
     pub(super) kind: &'a str,
     pub(super) raw: &'a Value,
+    properties: &'a Value,
     pub(super) part: Option<&'a Value>,
 }
 
 impl Module<'_> {
     pub(super) fn properties(&self) -> &Value {
-        &self.raw["properties"]
+        self.properties
     }
 
     pub(super) fn property(&self, name: &str) -> Option<&Value> {
@@ -650,11 +654,18 @@ pub(super) fn compile(
     catalog: &Catalog,
     preview: bool,
 ) -> Result<Plan, SimError> {
+    if graph["schema_version"] == "1.3" {
+        return if preview {
+            Err(SimError::Unexecutable)
+        } else {
+            compile_logical(graph, catalog)
+        };
+    }
     let modules = graph["modules"].as_array().ok_or(SimError::Unexecutable)?;
     let connections = graph["connections"]
         .as_array()
         .ok_or(SimError::Unexecutable)?;
-    if modules.len() > 2000 || connections.len() > 10_000 {
+    if modules.len() > MAX_INSTANCES || connections.len() > MAX_CONNECTIONS {
         return Err(SimError::GraphLimit);
     }
     let mut ids = HashSet::new();
@@ -670,6 +681,7 @@ pub(super) fn compile(
                 id,
                 kind,
                 raw,
+                properties: &raw["properties"],
                 part: catalog.parts.get(kind),
             })
         })
@@ -705,6 +717,156 @@ pub(super) fn compile(
     }
     let groups = resolve(graph, &modules, &indexed, catalog, &builder.ports, preview)?;
     let physical = Physical::compile(&modules, &groups, &builder.ports.ids)?;
+    finish_plan(builder, &groups, physical, &indexed)
+}
+
+fn compile_logical(graph: &Value, catalog: &Catalog) -> Result<Plan, SimError> {
+    let instances = graph["instances"]
+        .as_array()
+        .ok_or(SimError::Unexecutable)?;
+    let nets = graph["nets"].as_array().ok_or(SimError::Unexecutable)?;
+    if instances.len() > MAX_INSTANCES
+        || nets.len() > MAX_CONNECTIONS
+        || instances
+            .iter()
+            .flat_map(|instance| array(&instance["ports"]))
+            .take(MAX_LOGICAL_PORTS + 1)
+            .count()
+            > MAX_LOGICAL_PORTS
+    {
+        return Err(SimError::GraphLimit);
+    }
+    let graph = CircuitGraphV13::from_value(graph.clone()).map_err(|_| SimError::Unexecutable)?;
+    if graph.physical.is_some()
+        || graph.memory.iter().flatten().next().is_some()
+        || graph.controls.iter().flatten().next().is_some()
+    {
+        return Err(SimError::Unexecutable);
+    }
+    if let Some(presentation) = &graph.presentation_json {
+        let value =
+            wire_json::parse_unique(presentation.as_bytes()).map_err(|_| SimError::Unexecutable)?;
+        if value
+            .get("legacy_physical_connections")
+            .is_some_and(|connections| !connections.as_array().is_some_and(Vec::is_empty))
+        {
+            return Err(SimError::Unexecutable);
+        }
+    }
+
+    let mut builder = Builder::default();
+    let mut declared = HashSet::new();
+    for instance in &graph.instances {
+        let kind = instance
+            .component
+            .type_id
+            .as_deref()
+            .ok_or(SimError::Unexecutable)?;
+        let descriptor = catalog.signals.get(kind).ok_or(SimError::Unexecutable)?;
+        if instance.id.contains('.')
+            || catalog.parts.contains_key(kind)
+            || !matches!(descriptor["execution"].as_str(), Some("DIGITAL" | "VISUAL"))
+            || instance.parameters.iter().flatten().next().is_some()
+        {
+            return Err(SimError::Unexecutable);
+        }
+        let properties = match &instance.properties_json {
+            Some(encoded) => {
+                let value = wire_json::parse_unique(encoded.as_bytes())
+                    .map_err(|_| SimError::Unexecutable)?;
+                if !value.is_object() {
+                    return Err(SimError::Unexecutable);
+                }
+                value
+            }
+            None => Value::Null,
+        };
+        // The frozen migration retains the original module's property
+        // envelope, including physical descriptors that need separate binding.
+        let settings = &properties["properties"];
+        if properties.get("mount").is_some()
+            || properties.get("physicalDescriptor").is_some()
+            || properties
+                .get("signal_domains")
+                .is_some_and(|domains| domains["version"] != "1.0")
+            || !settings.is_null() && !settings.is_object()
+        {
+            return Err(SimError::Unexecutable);
+        }
+        let module = Module {
+            id: &instance.id,
+            kind,
+            raw: &Value::Null,
+            properties: settings,
+            part: None,
+        };
+        builder.module(&module, false)?;
+        for port in &instance.ports {
+            let endpoint = module.pin(&port.id);
+            let modeled = array(&descriptor["ports"])
+                .iter()
+                .find(|modeled| modeled["id"] == port.id)
+                .ok_or(SimError::Unexecutable)?;
+            if builder.ports.direction(&endpoint).is_none()
+                || port.width.is_some_and(|width| width != 1)
+                || port.direction.as_deref().is_some_and(|direction| {
+                    direction != "unspecified" && modeled["direction"] != direction
+                })
+                || port.domain.as_deref().is_some_and(|domain| {
+                    !modeled["domain"]
+                        .as_str()
+                        .is_some_and(|expected| expected.eq_ignore_ascii_case(domain))
+                })
+            {
+                return Err(SimError::Unexecutable);
+            }
+            declared.insert(endpoint);
+        }
+    }
+    for input in graph.inputs.iter().flatten() {
+        let endpoint = format!("{}.{}", input.instance, input.id);
+        let level = builder
+            .sources
+            .get_mut(&endpoint)
+            .ok_or(SimError::Unexecutable)?;
+        *level = match input.value.as_str() {
+            "0" => 0,
+            "1" => 1,
+            _ => return Err(SimError::Unexecutable),
+        };
+    }
+
+    // Terminal membership is authoritative. Schematic geometry and optional
+    // directed edges do not establish the direction of signal propagation.
+    let mut groups = Vec::with_capacity(graph.nets.len());
+    for net in graph.nets {
+        if !matches!(net.domain.as_deref(), None | Some("digital" | "clock")) {
+            return Err(SimError::Unexecutable);
+        }
+        let mut group: Vec<_> = net
+            .terminals
+            .into_iter()
+            .map(|terminal| format!("{}.{}", terminal.instance, terminal.port))
+            .collect();
+        group.sort();
+        groups.push(group);
+    }
+    let mut plan = finish_plan(builder, &groups, None, &HashMap::new())?;
+    // A worker model can contain internal pins beyond those in the exchange.
+    plan.ids.retain(|endpoint, _| declared.contains(endpoint));
+    plan.sources
+        .retain(|endpoint, _| declared.contains(endpoint));
+    plan.clocks.retain(|clock| declared.contains(&clock.name));
+    plan.probes.retain(|endpoint| declared.contains(endpoint));
+    Ok(plan)
+}
+
+fn finish_plan(
+    mut builder: Builder,
+    groups: &[Vec<String>],
+    physical: Option<Physical>,
+    indexed: &HashMap<&str, &Module<'_>>,
+) -> Result<Plan, SimError> {
     if let Some(physical) = &physical {
         for gate in &mut builder.gates {
             if indexed[gate.owner.as_str()].model() == "hc08-powered" {
@@ -713,7 +875,7 @@ pub(super) fn compile(
         }
     }
     let mut nets = Vec::new();
-    for group in &groups {
+    for group in groups {
         let drivers: Vec<_> = group
             .iter()
             .filter(|name| builder.ports.direction(name) == Some(Direction::Output))
@@ -721,7 +883,10 @@ pub(super) fn compile(
         if drivers.len() > 1
             && !drivers.iter().all(|name| {
                 split_endpoint(name).is_ok_and(|(module, pin)| {
-                    pin == "MINUS" && indexed[module].model() == "dc-source"
+                    pin == "MINUS"
+                        && indexed
+                            .get(module)
+                            .is_some_and(|module| module.model() == "dc-source")
                 })
             })
         {
@@ -733,7 +898,7 @@ pub(super) fn compile(
                 .filter(|name| builder.ports.direction(name) == Some(Direction::Input))
             {
                 let levels = match &physical {
-                    Some(physical) => physical.levels(&indexed, source, target)?,
+                    Some(physical) => physical.levels(indexed, source, target)?,
                     None => [0, 1],
                 };
                 nets.push((

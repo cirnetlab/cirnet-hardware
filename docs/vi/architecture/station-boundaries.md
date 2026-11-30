@@ -37,6 +37,14 @@ Với trạm vật lý đã được nghiệm thu, Start yêu cầu quyền th�
 
 Dữ liệu NCAP số đi trong `OperationReply.capture_payload`. `result_json` đi kèm chứa siêu dữ liệu. Kiểm thử phần mềm, trình điều khiển thử nghiệm và mô phỏng RTL không chứng nhận bảo vệ điện, ABI phần cứng, thu nhận tín hiệu thật hoặc thời gian đáp ứng.
 
+`ConfigureVirtualCircuit` nhận các mạng số và xung nhịp một bit của
+CircuitGraph 1.3 với mã loại linh kiện logic trong danh mục Simulator đã chọn.
+Hardware kiểm tra đồ thị bằng DTO Contracts đã đóng băng, xác định từng mạng từ
+các đầu cuối khai báo và biên dịch sang kế hoạch CNP hiện có. Định danh thư viện
+native chưa được ánh xạ, mô hình chưa được hỗ trợ, bản chiếu vật lý hoặc mạng có
+nhiều nguồn số trả về `UNEXECUTABLE`. Preview vật lý nội bộ tiếp tục dùng
+CircuitGraph 1.0–1.2.
+
 Trên Windows, dịch vụ native khởi động một worker đã xác minh SHA-256 cho
 lane preview chuyên biệt và kiểm tra một lượt trao đổi CNP với đồ thị rỗng
 trước khi báo sẵn sàng. Bước này chuẩn bị bộ kiểm tra preview và pipe riêng.

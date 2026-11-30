@@ -182,6 +182,39 @@ def test_virtual_plan_and_capture_are_bound_to_the_experiment(tmp_path):
         assert_no_capture(client, owner)
 
 
+def test_canonical_graph_runs_on_the_virtual_station(tmp_path):
+    original = json.dumps(GRAPH).encode("utf-8")
+    graph = {
+        "schema_version": "1.3",
+        "circuit_id": GRAPH["circuit_id"],
+        "provenance": {
+            "kind": "legacy",
+            "source_version": "1.0",
+            "source_sha256": sha256(original).hexdigest(),
+        },
+        "instances": [
+            {"id": "X", "component": {"type_id": "DIGITAL_SWITCH"}, "ports": [{"id": "OUT"}]},
+            {"id": "L", "component": {"type_id": "LED"}, "ports": [{"id": "IN"}]},
+        ],
+        "nets": [{"id": "signal", "terminals": [{"instance": "L", "port": "IN"}, {"instance": "X", "port": "OUT"}]}],
+        "inputs": [{"instance": "X", "id": "OUT", "value": "1"}],
+    }
+    context = target("canonical")
+    with native_server(tmp_path) as (channel, *_):
+        client = Client(channel)
+        duplicated = b'{"schema_version":"1.3",' + json.dumps(graph).encode("utf-8")[1:]
+        bad = client.call("ConfigureVirtualCircuit", pb.ConfigureVirtualRequest(
+            target=context, design_graph_json=duplicated))
+        assert not bad.accepted and bad.code == pb.INVALID_CONFIGURATION
+        prepare(client, context, graph=graph)
+        start_and_capture(client, context)
+        assert_safe(client.call("StopExecution", context))
+        assert_no_capture(client, context)
+        prepare(client, context, graph=graph)
+        start_and_capture(client, context)
+        assert_safe(client.call("StopExecution", context))
+
+
 def wait_for(predicate, deadline, message):
     while monotonic() < deadline:
         value = predicate()

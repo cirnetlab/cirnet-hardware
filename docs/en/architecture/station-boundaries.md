@@ -37,6 +37,14 @@ For a qualified physical station, Start requires authorization, a fresh safe res
 
 Digital NCAP bytes travel in `OperationReply.capture_payload`. The accompanying `result_json` contains metadata. Software tests, test drivers and RTL simulation do not certify electrical protection, a hardware ABI, real acquisition or timing.
 
+`ConfigureVirtualCircuit` accepts CircuitGraph 1.3 scalar digital and clock
+nets for the selected Simulator catalog's logical type IDs. Hardware validates
+the graph with the frozen Contracts DTO, resolves each net from its declared
+terminals, and compiles the existing CNP plan. An unbound native library
+identity, unsupported model, physical projection, or multiple digital drivers
+returns `UNEXECUTABLE`. The private physical Preview continues to use
+CircuitGraph 1.0–1.2.
+
 On Windows, the native service starts one hash-verified worker for the
 dedicated preview lane and checks an empty CNP exchange before reporting
 readiness. This prepares the preview validators and private pipes. Run
