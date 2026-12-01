@@ -10,6 +10,7 @@ Chạy cirnet-hardware --listen 127.0.0.1:50051. Trên Unix có thể dùng sock
 thành đường dẫn tuyệt đối tới [tệp ánh xạ phiên bản 1](../../../tests/rpc/fixtures/native-model-bindings.json)
 đã được người vận hành duyệt và đặt `CIRNET_SIM_NATIVE_BINDINGS_SHA256` thành
 SHA-256 viết thường của tệp. Mỗi bản ghi ánh xạ biến thể linh kiện đã ghim sang
-mô hình logic có sẵn. Đối tượng `ports` ánh xạ tên chân của mô hình sang ID cổng
+mô hình Simulator có sẵn. Đối tượng `ports` ánh xạ tên chân của mô hình sang ID cổng
 trong tài liệu gốc. Giữ nguyên byte của tệp cùng các artifact trạm, worker và
-danh mục đã chọn. Các luồng legacy hoạt động khi không đặt cả hai biến.
+danh mục đã chọn. Cả thực thi và xem trước đều dùng ánh xạ này để phân giải
+các linh kiện trong tài liệu gốc.

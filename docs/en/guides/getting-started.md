@@ -9,7 +9,7 @@ Run cirnet-hardware --listen 127.0.0.1:50051. On Unix, a local socket is also av
 For native CircuitGraph 1.3 execution, set `CIRNET_SIM_NATIVE_BINDINGS` to the
 absolute path of an operator-reviewed [version 1 binding file](../../../tests/rpc/fixtures/native-model-bindings.json)
 and `CIRNET_SIM_NATIVE_BINDINGS_SHA256` to its lowercase SHA-256. Each record
-maps a pinned component variant to an existing logical model. Its `ports`
+maps a pinned component variant to an existing Simulator model. Its `ports`
 object maps model pin names to authored port IDs. Preserve the binding bytes
-with the selected station, worker and catalog artifacts. Legacy execution
-works with both settings omitted.
+with the selected station, worker and catalog artifacts. Both execution and
+preview resolve authored instances through these bindings.

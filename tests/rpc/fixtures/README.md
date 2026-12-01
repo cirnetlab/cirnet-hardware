@@ -14,3 +14,7 @@ components from its pinned library revision and maps the modeled pin names to
 the authored ports. The native RPC suite sends the projection bytes to
 Hardware and verifies truth-table transitions, clock timing, saved input and
 control settings, NCAP and Stop with the real C++ worker.
+
+`native-parity-model-bindings.json` binds the canonical equivalents of the
+reference GPIO, clock, breadboard and powered DC tests. These test designs
+keep the reference signal names and compare the same NCAP bytes and DC results.

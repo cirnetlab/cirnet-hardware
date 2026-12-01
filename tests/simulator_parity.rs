@@ -1,10 +1,10 @@
-use cirnet_contracts_native::{capture, circuit_graph::migrate_legacy, validation::Registry};
+use cirnet_contracts_native::{capture, validation::Registry};
 use cirnet_hardware_native::simulator::{SimError, Simulator};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     path::PathBuf,
-    sync::{Arc, atomic::AtomicBool},
+    sync::{Arc, OnceLock, atomic::AtomicBool},
 };
 
 fn simulator() -> Simulator {
@@ -15,6 +15,182 @@ fn simulator() -> Simulator {
     let sha256 = std::env::var("CIRNET_SIM_CPP_WORKER_SHA256").expect("pinned Simulator digest");
     let registry = Arc::new(Registry::load(&root).unwrap());
     Simulator::new(worker, &sha256, 4, &root, registry).unwrap()
+}
+
+fn parity_simulator() -> Simulator {
+    let bindings = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/rpc/fixtures/native-parity-model-bindings.json");
+    let digest = format!("{:x}", Sha256::digest(std::fs::read(&bindings).unwrap()));
+    simulator()
+        .with_native_model_bindings(&bindings, &digest)
+        .unwrap()
+}
+
+fn parity_instance(id: &str, component: &str) -> Value {
+    static SIGNAL_CATALOG: OnceLock<Value> = OnceLock::new();
+    let catalog = SIGNAL_CATALOG.get_or_init(|| {
+        let root = PathBuf::from(std::env::var_os("CIRNET_CONTRACTS_ROOT").unwrap());
+        let bytes =
+            std::fs::read(root.join("contracts/design-models/signal-port-catalog.json")).unwrap();
+        cirnet_contracts_native::wire_json::parse(&bytes).unwrap()
+    });
+    let bindings: Value = serde_json::from_str(include_str!(
+        "rpc/fixtures/native-parity-model-bindings.json"
+    ))
+    .unwrap();
+    let binding = bindings["bindings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|binding| binding["component"]["component_id"] == component)
+        .unwrap();
+    let descriptor = catalog["components"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["type"] == binding["model"])
+        .unwrap();
+    let ports: Vec<_> = descriptor["ports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|port| {
+            json!({
+                "id": binding["ports"][port["id"].as_str().unwrap()],
+                "direction": port["direction"],
+                "domain": port["domain"].as_str().unwrap().to_ascii_lowercase(), "width": 1,
+            })
+        })
+        .collect();
+    json!({"id":id, "component":binding["component"], "ports":ports})
+}
+
+fn native_graph(id: &str, instances: Vec<Value>, nets: Vec<Value>) -> Value {
+    json!({
+        "schema_version":"1.3","circuit_id":id,
+        "provenance":{"kind":"native","project_id":"parity","manifest_sha256":"a".repeat(64),
+            "schematic_id":"drawing","resources":[
+                {"id":"parity-library","kind":"library","sha256":"b".repeat(64)},
+                {"id":"drawing","kind":"schematic","sha256":"c".repeat(64)}
+            ]},
+        "instances":instances,"nets":nets
+    })
+}
+
+fn native_assembly(graph: &mut Value, links: Vec<Value>) {
+    graph["provenance"]["assembly_id"] = json!("layout");
+    graph["provenance"]["resources"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":"layout","kind":"assembly","sha256":"d".repeat(64)}));
+    let placements: Vec<_> = graph["instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            json!({"id":row["id"], "schematic_instance":row["id"],"translation_mm":[0,0,0],
+                "rotation_xyzw":[0,0,0,1],"scale":[1,1,1]})
+        })
+        .collect();
+    graph["physical"] = json!({"instances":placements, "boards":[], "mounts":[], "links":links});
+}
+
+fn link(id: &str, from: (&str, &str), to: (&str, &str)) -> Value {
+    json!({"id":id, "start":{"kind":"port","instance":from.0,"port":from.1},
+        "end":{"kind":"port","instance":to.0,"port":to.1}})
+}
+
+#[test]
+#[ignore = "requires the pinned Contracts resources and worker"]
+fn canonical_internal_switch_contacts_use_explicit_initial_control() {
+    let simulator = parity_simulator();
+    let mut graph = native_graph(
+        "native-switch",
+        vec![
+            parity_instance("PS", "dc-supply"),
+            parity_instance("R", "resistor"),
+            parity_instance("L", "series-led"),
+            parity_instance("S", "toggle"),
+        ],
+        vec![],
+    );
+    native_assembly(
+        &mut graph,
+        vec![
+            link("feed", ("PS", "positive"), ("S", "common")),
+            link("closed", ("S", "closed-when-set"), ("R", "first")),
+            link("series", ("R", "second"), ("L", "anode")),
+            link("return", ("L", "cathode"), ("PS", "ground")),
+        ],
+    );
+    assert_eq!(
+        simulator.preview(&graph).unwrap()["device_states"]["L"]["state"],
+        "OFF"
+    );
+    graph["controls"] = json!([{"instance":"S","id":"state","value":"1"}]);
+    let output = simulator.preview(&graph).unwrap();
+    assert_eq!(output["device_states"]["S"]["state"], "PASSIVE");
+    assert_eq!(output["device_states"]["L"]["state"], "ON");
+    assert!(
+        (output["device_states"]["L"]["currentAmps"]
+            .as_f64()
+            .unwrap()
+            - 3.0 / 330.0)
+            .abs()
+            < 1e-12
+    );
+    assert!(simulator.compile(&graph).is_ok());
+    graph["controls"][0]["id"] = json!("unknown");
+    assert_eq!(
+        simulator.preview(&graph),
+        Err(SimError::UnsupportedGraphFeature)
+    );
+    simulator.shutdown().unwrap();
+}
+
+#[test]
+#[ignore = "requires the pinned Contracts resources and worker"]
+fn canonical_preview_only_part_does_not_become_executable() {
+    let simulator = parity_simulator();
+    let mut graph = native_graph(
+        "native-unsupported",
+        vec![parity_instance("Q", "transistor")],
+        vec![],
+    );
+    native_assembly(&mut graph, vec![]);
+    assert_eq!(
+        simulator.preview(&graph).unwrap()["device_states"]["Q"]["state"],
+        "UNSUPPORTED"
+    );
+    assert!(matches!(
+        simulator.compile(&graph),
+        Err(SimError::AnalogUnavailable)
+    ));
+    simulator.shutdown().unwrap();
+}
+
+#[test]
+#[ignore = "requires the pinned Contracts resources and worker"]
+fn canonical_dc_returns_use_the_bound_ground_port() {
+    let simulator = parity_simulator();
+    let mut graph = native_graph(
+        "native-common-ground",
+        vec![
+            parity_instance("A", "dc-supply"),
+            parity_instance("B", "dc-supply"),
+        ],
+        vec![],
+    );
+    let mut bonding = link("return", ("A", "ground"), ("B", "ground"));
+    native_assembly(&mut graph, vec![bonding.clone()]);
+    assert!(simulator.compile(&graph).is_ok());
+    bonding["start"]["port"] = json!("positive");
+    graph["physical"]["links"][0] = bonding;
+    assert!(matches!(
+        simulator.compile(&graph),
+        Err(SimError::Unexecutable)
+    ));
+    simulator.shutdown().unwrap();
 }
 
 #[test]
@@ -41,19 +217,20 @@ fn worker_rejects_an_incorrect_sha256() {
 #[test]
 #[ignore = "requires the pinned Contracts resources and worker"]
 fn worker_preserves_digital_samples_and_exact_ncap() {
-    let simulator = simulator();
-    let graph = json!({
-        "schema_version": "1.0", "circuit_id": "stage3-and",
-        "modules": [
-            {"id":"A", "type":"DIGITAL_SWITCH", "properties":{"state":false}},
-            {"id":"B", "type":"DIGITAL_SWITCH", "properties":{"state":true}},
-            {"id":"G", "type":"74HC08"},
+    let simulator = parity_simulator();
+    let mut graph = native_graph(
+        "stage3-and",
+        vec![
+            parity_instance("A", "source"),
+            parity_instance("B", "source"),
+            parity_instance("G", "gate"),
         ],
-        "connections": [
-            {"source":"A.OUT", "destination":"G.A1"},
-            {"source":"B.OUT", "destination":"G.B1"},
+        vec![
+            net("a", ("A", "OUT"), ("G", "A1")),
+            net("b", ("B", "OUT"), ("G", "B1")),
         ],
-    });
+    );
+    graph["controls"] = json!([{"instance":"B", "id":"state", "value":"1"}]);
     let plan = simulator.compile(&graph).unwrap();
     assert!(plan.has_endpoint("G.Y1"));
     let output = simulator
@@ -81,39 +258,37 @@ fn worker_preserves_digital_samples_and_exact_ncap() {
     simulator.shutdown().unwrap();
 }
 
+fn net(id: &str, from: (&str, &str), to: (&str, &str)) -> Value {
+    json!({"id":id, "domain":"digital", "terminals":[
+        {"instance":from.0,"port":from.1},{"instance":to.0,"port":to.1}
+    ]})
+}
+
 fn canonical_and_graph() -> Value {
-    let contracts = PathBuf::from(std::env::var_os("CIRNET_CONTRACTS_ROOT").unwrap());
-    let registry = Registry::load(&contracts).unwrap();
-    let original = json!({
-        "schema_version": "1.0",
-        "circuit_id": "canonical-and",
-        "modules": [
-            {"id":"SW1","type":"DIGITAL_SWITCH","properties":{"state":true}},
-            {"id":"SW2","type":"DIGITAL_SWITCH","properties":{"state":true}},
-            {"id":"U1","type":"74HC08","properties":{"delay_ns":6}},
-            {"id":"LED1","type":"LED"}
+    let mut gate = parity_instance("U1", "gate");
+    gate["parameters"] = json!([{"id":"delay","value":"6e-9","unit":"second"}]);
+    let mut graph = native_graph(
+        "canonical-and",
+        vec![
+            parity_instance("SW1", "source"),
+            parity_instance("SW2", "source"),
+            gate,
+            parity_instance("LED1", "indicator"),
         ],
-        "connections": [
-            {"source":"SW1.OUT","destination":"U1.A1"},
-            {"source":"SW2.OUT","destination":"U1.B1"},
-            {"source":"U1.Y1","destination":"LED1.IN"},
-        ]
-    });
-    let original = serde_json::to_vec(&original).unwrap();
-    let mut graph = migrate_legacy(&registry, &original).unwrap().graph;
-    for net in &mut graph.nets {
-        net.directed_edges = None;
-        net.terminals.reverse();
-    }
-    let mut graph = serde_json::to_value(graph).unwrap();
-    graph["inputs"] = json!([{"instance":"SW2","id":"OUT","value":"0"}]);
+        vec![
+            net("switch-one", ("U1", "A1"), ("SW1", "OUT")),
+            net("switch-two", ("U1", "B1"), ("SW2", "OUT")),
+            net("lamp", ("LED1", "IN"), ("U1", "Y1")),
+        ],
+    );
+    graph["controls"] = json!([{"instance":"SW1","id":"state","value":"1"}]);
     graph
 }
 
 #[test]
 #[ignore = "requires the pinned Contracts resources and worker"]
 fn canonical_nets_drive_the_existing_worker_and_capture() {
-    let simulator = simulator();
+    let simulator = parity_simulator();
     let graph = canonical_and_graph();
     let plan = simulator.compile(&graph).unwrap();
     assert!(plan.has_endpoint("U1.Y1"));
@@ -162,7 +337,7 @@ fn canonical_nets_drive_the_existing_worker_and_capture() {
 #[test]
 #[ignore = "requires the pinned Contracts resources and worker"]
 fn canonical_runtime_rejects_graphs_without_supported_bindings() {
-    let simulator = simulator();
+    let simulator = parity_simulator();
     let graph = canonical_and_graph();
     let mut dangling = graph.clone();
     dangling["nets"][0]["terminals"][0]["port"] = json!("missing");
@@ -182,13 +357,20 @@ fn canonical_runtime_rejects_graphs_without_supported_bindings() {
             terminals.retain(|terminal| terminal["instance"] != "SW2");
         }
     }
+    assert!(simulator.preview(&graph).is_ok());
+    let mut unsupported = graph.clone();
+    unsupported["instances"][0]["component"]["component_id"] = json!("unmapped-switch");
     assert!(matches!(
-        simulator.preview(&graph),
-        Err(SimError::Unexecutable)
+        simulator.compile(&unsupported),
+        Err(SimError::UnboundModel)
     ));
     let mut unsupported = graph;
-    unsupported["instances"][0]["component"]["type_id"] = json!("unmapped-switch");
-    for invalid in [dangling, wide, analog, contention, unsupported] {
+    unsupported["inputs"] = json!([{"instance":"SW2","id":"OUT","value":"0"}]);
+    assert!(matches!(
+        simulator.compile(&unsupported),
+        Err(SimError::UnsupportedGraphFeature)
+    ));
+    for invalid in [dangling, wide, analog, contention] {
         assert!(matches!(
             simulator.compile(&invalid),
             Err(SimError::Unexecutable)
@@ -264,18 +446,10 @@ fn native_physical_links_drive_the_existing_dc_series_model() {
     assert_eq!(result["device_states"]["PS"]["state"], "POWERED");
     assert_eq!(result["device_states"]["L"]["state"], "ON");
     assert_eq!(result["device_states"]["R"]["resistanceOhms"], 330);
-    let legacy = json!({
-        "schema_version":"1.1","circuit_id":"ref-dc",
-        "modules":[{"id":"PS","type":"DC_SUPPLY","properties":{"voltage":5}},
-            {"id":"R","type":"RESISTOR_AXIAL","properties":{"resistance_ohm":330}},
-            {"id":"L","type":"LED_LTL307EE"}],
-        "connections":[{"source":"PS.PLUS","destination":"R.A"},
-            {"source":"R.B","destination":"L.A"},{"source":"L.K","destination":"PS.MINUS"}]
-    });
-    assert_eq!(
-        result["device_states"],
-        simulator.preview(&legacy).unwrap()["device_states"]
-    );
+    let current = result["device_states"]["L"]["currentAmps"]
+        .as_f64()
+        .unwrap();
+    assert!((current - 3.0 / 330.0).abs() < 1e-12);
     let physical = &mut graph["physical"];
     let resistor = &mut physical["instances"][2];
     resistor["parent"] = json!("bench");
@@ -312,27 +486,32 @@ fn native_physical_links_drive_the_existing_dc_series_model() {
 
 #[test]
 #[ignore = "requires the pinned Contracts resources and worker"]
-fn preview_projects_powered_dc_and_reports_unsupported_parts() {
-    let simulator = simulator();
-    let graph = json!({
-        "schema_version":"1.1", "circuit_id":"stage3-power",
-        "modules":[
-            {"id":"PS","type":"DC_SUPPLY","properties":{"voltage":5}},
-            {"id":"U","type":"SN74HC08N"},
-            {"id":"A","type":"DIGITAL_SWITCH","properties":{"state":true}},
-            {"id":"R","type":"RESISTOR_AXIAL","properties":{"resistance_ohm":330}},
-            {"id":"L","type":"LED_LTL307EE"},
+fn canonical_powered_gate_drives_dc_and_exact_capture() {
+    let simulator = parity_simulator();
+    let mut graph = native_graph(
+        "stage3-power",
+        vec![
+            parity_instance("PS", "dc-supply"),
+            parity_instance("U", "hc08"),
+            parity_instance("A", "source"),
+            parity_instance("R", "resistor"),
+            parity_instance("L", "series-led"),
         ],
-        "connections":[
-            {"source":"PS.PLUS","destination":"U.14"},
-            {"source":"PS.MINUS","destination":"U.7"},
-            {"source":"PS.PLUS","destination":"U.1"},
-            {"source":"A.OUT","destination":"U.2"},
-            {"source":"U.3","destination":"R.A"},
-            {"source":"R.B","destination":"L.A"},
-            {"source":"L.K","destination":"PS.MINUS"},
+        vec![],
+    );
+    graph["controls"] = json!([{"instance":"A", "id":"state", "value":"1"}]);
+    native_assembly(
+        &mut graph,
+        vec![
+            link("power", ("PS", "positive"), ("U", "14")),
+            link("ground", ("PS", "ground"), ("U", "7")),
+            link("signal-a", ("PS", "positive"), ("U", "1")),
+            link("signal-b", ("A", "OUT"), ("U", "2")),
+            link("gate", ("U", "3"), ("R", "first")),
+            link("series", ("R", "second"), ("L", "anode")),
+            link("return", ("L", "cathode"), ("PS", "ground")),
         ],
-    });
+    );
     let output = simulator.preview(&graph).unwrap();
     assert_eq!(output["device_states"]["U"]["state"], "POWERED");
     assert_eq!(output["device_states"]["L"]["state"], "ON");
@@ -367,33 +546,94 @@ fn preview_projects_powered_dc_and_reports_unsupported_parts() {
             &config,
             &Value::Null,
             &Value::Null,
-            &json!({"PS.PLUS":0}),
+            &json!({"PS.positive":0}),
             &cancelled
         ),
         Err(SimError::Unexecutable),
     );
 
-    let unsupported = json!({
-        "schema_version":"1.1", "circuit_id":"stage3-unsupported",
-        "modules":[{"id":"Q","type":"TRANSISTOR_2N3904"}], "connections":[],
-    });
-    assert!(simulator.compile(&unsupported).is_err());
-    assert_eq!(
-        simulator.preview(&unsupported).unwrap()["device_states"]["Q"]["state"],
-        "UNSUPPORTED"
+    simulator.shutdown().unwrap();
+}
+
+#[test]
+#[ignore = "requires the pinned Contracts resources and worker"]
+fn canonical_rigid_mount_uses_exact_board_contacts_and_package_terminals() {
+    let simulator = parity_simulator();
+    let gate = parity_instance("U", "hc08");
+    let component = gate["component"].clone();
+    let mut graph = native_graph(
+        "mounted-parity",
+        vec![parity_instance("PS", "dc-supply"), gate],
+        vec![],
     );
+    let jumper = |contact: &str| json!({"board":"BB", "contact":contact});
+    let wire = |id, port, hole| {
+        json!({"id": id, "start": {"kind":"port","instance":"PS","port":port},
+            "end":{"kind":"contact","board":"BB","contact":hole}})
+    };
+    native_assembly(
+        &mut graph,
+        vec![
+            wire("power", "positive", "rail-1"),
+            wire("ground", "ground", "ground"),
+        ],
+    );
+    let physical = &mut graph["physical"];
+    physical["instances"].as_array_mut().unwrap().push(json!({
+        "id":"BB", "translation_mm":[0,0,0], "rotation_xyzw":[0,0,0,1], "scale":[1,1,1]
+    }));
+    let gate = &mut physical["instances"][1];
+    gate["parent"] = json!("BB");
+    gate["component"] = component;
+    gate["package"] = json!({"id":"dip14","revision":"r1"});
+    gate["terminal_ports"] = json!([
+        {"terminal":"left-a","port":"1"}, {"terminal":"left-b","port":"2"},
+        {"terminal":"ground-pin","port":"7"}, {"terminal":"power-pin","port":"14"}
+    ]);
+    physical["boards"] = json!([{"instance":"BB","id":"board","revision":"r1","contacts":[
+        {"id":"rail-1","node":"rail","position_mm":[0,0,0]},
+        {"id":"rail-2","node":"rail","position_mm":[1,0,0]},
+        {"id":"bridge","node":"strip","position_mm":[0,0,1]},
+        {"id":"supply","node":"rail","position_mm":[1,0,1]},
+        {"id":"terminal-a","node":"strip","position_mm":[0,0,2]},
+        {"id":"terminal-b","node":"strip","position_mm":[1,0,2]},
+        {"id":"ground","position_mm":[0,0,3]},
+        {"id":"unpowered","position_mm":[1,0,3]}
+    ]}]);
+    physical["jumpers"] = json!([{"id":"bridge","start":jumper("rail-2"),"end":jumper("bridge")}]);
+    physical["mounts"] = json!([{"instance":"U","board":"BB","mode":"rigid","contacts":[
+        {"terminal":"left-a","contact":"terminal-a"},
+        {"terminal":"left-b","contact":"terminal-b"},
+        {"terminal":"ground-pin","contact":"ground"},
+        {"terminal":"power-pin","contact":"supply"}
+    ]}]);
+    let result = simulator.preview(&graph).unwrap();
+    assert_eq!(result["device_states"]["U"]["state"], "POWERED");
+    assert_eq!(result["pin_values"]["U.3"], 1);
+    let mut disconnected = graph.clone();
+    disconnected["physical"]["mounts"][0]["contacts"][3]["contact"] = json!("unpowered");
+    assert_eq!(
+        simulator.preview(&disconnected).unwrap()["device_states"]["U"]["state"],
+        "UNPOWERED"
+    );
+    for invalid in ["missing-contact", "terminal-a"] {
+        graph["physical"]["mounts"][0]["contacts"][3]["contact"] = json!(invalid);
+        assert!(matches!(
+            simulator.compile(&graph),
+            Err(SimError::Unexecutable)
+        ));
+        assert_eq!(simulator.preview(&graph), Err(SimError::Unexecutable));
+    }
     simulator.shutdown().unwrap();
 }
 
 #[test]
 #[ignore = "requires the pinned Contracts resources and worker"]
 fn clock_and_vectors_preserve_order_and_exact_event_budget() {
-    let simulator = simulator();
-    let graph = json!({
-        "schema_version":"1.0", "circuit_id":"clock",
-        "modules":[{"id":"C","type":"CLOCK","properties":{"frequency_hz":100_000_000}}],
-        "connections":[],
-    });
+    let simulator = parity_simulator();
+    let mut clock_part = parity_instance("C", "clock");
+    clock_part["parameters"] = json!([{"id":"frequency","value":"1e8","unit":"hertz"}]);
+    let graph = native_graph("clock", vec![clock_part], vec![]);
     let plan = simulator.compile(&graph).unwrap();
     let clock = json!({"signal":"C.OUT","period_ns":5.0,"cycles":3.0});
     let config = json!({"signals":["C.OUT"],"duration_ns":12.0,"max_events":6.0});
@@ -446,33 +686,16 @@ fn clock_and_vectors_preserve_order_and_exact_event_budget() {
 
 #[test]
 #[ignore = "requires the pinned Contracts resources and worker"]
-fn mounted_breadboard_resolves_only_validated_bonds() {
-    let root = PathBuf::from(std::env::var_os("CIRNET_CONTRACTS_ROOT").unwrap());
-    let fixture =
-        std::fs::read(root.join("contracts/design-models/fixtures/physical-mounting-parity.json"))
-            .unwrap();
-    let mut fixture = cirnet_contracts_native::wire_json::parse(&fixture).unwrap();
-    let graph = &mut fixture["graph"];
-    graph["modules"].as_array_mut().unwrap().push(json!({
-        "id":"PS","type":"DC_SUPPLY","position":{"x":-5,"y":0,"z":5},
-    }));
-    graph["connections"] = json!([
-        {"source":"PS.PLUS","destination":"BB.contact:rail:top-positive:01"},
-        {"source":"BB.contact:rail:top-positive:50","destination":"BB.contact:terminal:A:25"},
-        {"source":"PS.MINUS","destination":"BB.contact:terminal:J:31"},
-        {"source":"PS.PLUS","destination":"BB.contact:terminal:J:25"},
-        {"source":"PS.PLUS","destination":"BB.contact:terminal:J:26"},
-    ]);
-    let simulator = simulator();
-    let preview = simulator.preview(graph).unwrap();
-    assert_eq!(preview["device_states"]["U"]["state"], "POWERED");
-    assert_eq!(preview["pin_values"]["U.3"], 1);
-    // Existing physical mounting semantics reject a pin bonded to the wrong strip.
-    graph["modules"][1]["mount"]["contacts"][0]["contactId"] = json!("terminal:F:26");
-    assert!(matches!(
-        simulator.compile(graph),
-        Err(SimError::Unexecutable)
-    ));
-    assert_eq!(simulator.preview(graph), Err(SimError::Unexecutable));
+fn retired_circuit_graph_versions_are_rejected() {
+    let simulator = parity_simulator();
+    for version in ["1.0", "1.1", "1.2"] {
+        let graph =
+            json!({"schema_version":version,"circuit_id":"retired","modules":[],"connections":[]});
+        assert!(matches!(
+            simulator.compile(&graph),
+            Err(SimError::Unexecutable)
+        ));
+        assert_eq!(simulator.preview(&graph), Err(SimError::Unexecutable));
+    }
     simulator.shutdown().unwrap();
 }

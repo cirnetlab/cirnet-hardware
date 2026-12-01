@@ -21,15 +21,46 @@ CANONICAL = "cirnet.hardware.v2.HardwareService"
 RETIRED = "netcircuit.hardware.v2.HardwareService"
 VIRTUAL = "virtual-station-01"
 PHYSICAL = "physical-station-01"
-GRAPH = {
-    "schema_version": "1.0",
-    "circuit_id": "native-rpc-led",
-    "modules": [
-        {"id": "X", "type": "DIGITAL_SWITCH", "properties": {"state": True}},
-        {"id": "L", "type": "LED"},
-    ],
-    "connections": [{"source": "X.OUT", "destination": "L.IN"}],
+PARITY_BINDINGS = Path(__file__).with_name("fixtures") / "native-parity-model-bindings.json"
+PARITY_COMPONENTS = {
+    row["component"]["component_id"]: row["component"]
+    for row in json.loads(PARITY_BINDINGS.read_bytes())["bindings"]
 }
+
+
+def native_graph(circuit_id, instances, nets=(), controls=()):
+    return {
+        "schema_version": "1.3",
+        "circuit_id": circuit_id,
+        "provenance": {
+            "kind": "native", "project_id": "parity", "manifest_sha256": "a" * 64,
+            "schematic_id": "drawing", "resources": [
+                {"id": "parity-library", "kind": "library", "sha256": "b" * 64},
+                {"id": "drawing", "kind": "schematic", "sha256": "c" * 64},
+            ],
+        },
+        "instances": list(instances),
+        "nets": list(nets),
+        "controls": list(controls),
+    }
+
+
+def native_instance(instance, model, port, direction, domain):
+    return {
+        "id": instance, "component": PARITY_COMPONENTS[model],
+        "ports": [{"id": port, "direction": direction, "domain": domain, "width": 1}],
+    }
+
+
+GRAPH = native_graph(
+    "native-rpc-led",
+    [native_instance("X", "source", "OUT", "output", "digital"),
+     native_instance("L", "indicator", "IN", "input", "digital")],
+    nets=[{"id": "signal", "domain": "digital", "terminals": [
+        {"instance": "L", "port": "IN"}, {"instance": "X", "port": "OUT"},
+    ]}],
+    controls=[{"instance": "X", "id": "state", "value": "1"}],
+)
 CAPTURE = {"signals": ["output"], "duration_ns": 20}
 EXPECTED = {
     "duration_ns": 20,
@@ -185,34 +216,33 @@ def test_virtual_plan_and_capture_are_bound_to_the_experiment(tmp_path):
 
 
 def test_canonical_graph_runs_on_the_virtual_station(tmp_path):
-    original = json.dumps(GRAPH).encode("utf-8")
-    graph = {
-        "schema_version": "1.3",
-        "circuit_id": GRAPH["circuit_id"],
-        "provenance": {
-            "kind": "legacy",
-            "source_version": "1.0",
-            "source_sha256": sha256(original).hexdigest(),
-        },
-        "instances": [
-            {"id": "X", "component": {"type_id": "DIGITAL_SWITCH"}, "ports": [{"id": "OUT"}]},
-            {"id": "L", "component": {"type_id": "LED"}, "ports": [{"id": "IN"}]},
-        ],
-        "nets": [{"id": "signal", "terminals": [{"instance": "L", "port": "IN"}, {"instance": "X", "port": "OUT"}]}],
-        "inputs": [{"instance": "X", "id": "OUT", "value": "1"}],
-    }
     context = target("canonical")
     with native_server(tmp_path) as (channel, *_):
         client = Client(channel)
-        duplicated = b'{"schema_version":"1.3",' + json.dumps(graph).encode("utf-8")[1:]
+        duplicated = b'{"schema_version":"1.3",' + json.dumps(GRAPH).encode("utf-8")[1:]
         bad = client.call("ConfigureVirtualCircuit", pb.ConfigureVirtualRequest(
             target=context, design_graph_json=duplicated))
         assert not bad.accepted and bad.code == pb.INVALID_CONFIGURATION
-        prepare(client, context, graph=graph)
+        prepare(client, context)
         start_and_capture(client, context)
         assert_safe(client.call("StopExecution", context))
         assert_no_capture(client, context)
-        prepare(client, context, graph=graph)
+        prepare(client, context)
+        start_and_capture(client, context)
+        assert_safe(client.call("StopExecution", context))
+
+
+@pytest.mark.parametrize("version", ["1.0", "1.1", "1.2"])
+def test_retired_circuit_graph_is_rejected_at_configure(tmp_path, version):
+    context = target("retired-graph")
+    with native_server(tmp_path) as (channel, *_):
+        client = Client(channel)
+        old = {"schema_version": version, "circuit_id": "retired", "modules": [], "connections": []}
+        bad = client.call("ConfigureVirtualCircuit", pb.ConfigureVirtualRequest(
+            target=context, design_graph_json=json.dumps(old).encode("utf-8")))
+        assert not bad.accepted and bad.code == pb.UNEXECUTABLE
+        assert not bad.capture_payload
+        prepare(client, context)
         start_and_capture(client, context)
         assert_safe(client.call("StopExecution", context))
 
@@ -361,6 +391,9 @@ def loopback_server(
         "CIRNET_SIMULATION_BACKEND": "cpp",
         "CIRNET_SIMULATION_WORKERS": str(worker_count),
     }
+    if "CIRNET_SIM_NATIVE_BINDINGS" not in env:
+        env["CIRNET_SIM_NATIVE_BINDINGS"] = str(PARITY_BINDINGS)
+        env["CIRNET_SIM_NATIVE_BINDINGS_SHA256"] = sha(PARITY_BINDINGS)
     out = tmp_path / "hardware.stdout.log"
     err = tmp_path / "hardware.stderr.log"
     with out.open("wb") as stdout, err.open("wb") as stderr:
@@ -443,12 +476,9 @@ def test_capabilities_run_capture_reset_and_reentry_match_reference(tmp_path):
 
 
 def test_large_clock_ncap_matches_reference(tmp_path):
-    graph = {
-        "schema_version": "1.0",
-        "circuit_id": "baseline-clock",
-        "modules": [{"id": "C", "type": "CLOCK", "properties": {"frequency_hz": 100_000_000}}],
-        "connections": [],
-    }
+    clock = native_instance("C", "clock", "OUT", "output", "clock")
+    clock["parameters"] = [{"id": "frequency", "value": "1e8", "unit": "hertz"}]
+    graph = native_graph("baseline-clock", [clock])
     sample_count = 100_000
     duration = 5 * (sample_count - 1)
     capture = {"signals": ["C.OUT"], "duration_ns": duration, "max_events": sample_count}

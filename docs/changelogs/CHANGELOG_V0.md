@@ -13,6 +13,7 @@
 
 ### Changed
 
+- Use revision-bound CircuitGraph 1.3 for Configure and Preview. Remove the historical graph compiler and verify native digital and DC behavior with the existing C++ worker.
 - Standardize English major-version changelog navigation.
 
 ## v0.3.0-dev.1 — Development

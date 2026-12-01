@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "bindings": [
+    {"component":{"library":{"id":"parity-library","version":"r1","sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"component_id":"source","revision":"r1","variant":"bench"},"model":"DIGITAL_SWITCH","ports":{"OUT":"OUT"}},
+    {"component":{"library":{"id":"parity-library","version":"r1","sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"component_id":"clock","revision":"r1","variant":"bench"},"model":"CLOCK","ports":{"OUT":"OUT"}},
+    {"component":{"library":{"id":"parity-library","version":"r1","sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"component_id":"gate","revision":"r1","variant":"bench"},"model":"AND","ports":{"A":"A1","B":"B1","Y":"Y1"}},
+    {"component":{"library":{"id":"parity-library","version":"r1","sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"component_id":"indicator","revision":"r1","variant":"bench"},"model":"LED","ports":{"IN":"IN"}},
+    {"component":{"library":{"id":"parity-library","version":"r1","sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"component_id":"dc-supply","revision":"r1","variant":"bench"},"model":"DC_SUPPLY","ports":{"PLUS":"positive","MINUS":"ground"}},
+    {"component":{"library":{"id":"parity-library","version":"r1","sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"component_id":"resistor","revision":"r1","variant":"bench"},"model":"RESISTOR_AXIAL","ports":{"A":"first","B":"second"}},
+    {"component":{"library":{"id":"parity-library","version":"r1","sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"component_id":"series-led","revision":"r1","variant":"bench"},"model":"LED_LTL307EE","ports":{"A":"anode","K":"cathode"}},
+    {"component":{"library":{"id":"parity-library","version":"r1","sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"component_id":"transistor","revision":"r1","variant":"bench"},"model":"TRANSISTOR_2N3904","ports":{"1":"emitter","2":"base","3":"collector"}},
+    {"component":{"library":{"id":"parity-library","version":"r1","sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"component_id":"toggle","revision":"r1","variant":"bench"},"model":"TOGGLE_SWITCH_200MSP1","ports":{"1":"closed-when-set","2":"common","3":"closed-when-clear"}},
+    {"component":{"library":{"id":"parity-library","version":"r1","sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"component_id":"hc08","revision":"r1","variant":"bench"},"model":"SN74HC08N","ports":{"1":"1","2":"2","3":"3","4":"4","5":"5","6":"6","7":"7","8":"8","9":"9","10":"10","11":"11","12":"12","13":"13","14":"14"}}
+  ]
+}

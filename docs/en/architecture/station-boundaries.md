@@ -44,22 +44,23 @@ For a qualified physical station, Start requires authorization, a fresh safe res
 
 Digital NCAP bytes travel in `OperationReply.capture_payload`. The accompanying `result_json` contains metadata. Software tests, test drivers and RTL simulation do not certify electrical protection, a hardware ABI, real acquisition or timing.
 
-`ConfigureVirtualCircuit` accepts CircuitGraph 1.3 scalar digital and clock
-nets for the selected Simulator catalog's logical type IDs and explicitly
-bound native library components. Hardware validates the graph with the frozen
-Contracts DTO and compiles declared net terminals into the existing CNP plan.
+`ConfigureVirtualCircuit` and private Preview accept CircuitGraph 1.3 with
+native project provenance. Hardware validates the exchange with the selected
+Contracts DTO and compiles scalar digital and clock nets or explicit assembly
+connections into the existing CNP plan. Requests with CircuitGraph 1.0–1.2
+are rejected.
 The binding covers the exact library ID, version and resource SHA-256,
 component ID and revision, variant, and a one-to-one port map. Runtime signal
 names use the authored instance and port IDs, with `.` reserved as the separator.
 
-The native digital profile supports switch `state` controls, initial levels
-for isolated scalar input terminals, gate `delay` in exact whole nanoseconds
-expressed in seconds, and clock `frequency` in hertz with a whole-nanosecond
-period. Configuration uses the [build and start guide](../guides/getting-started.md).
-An unknown native identity or unsupported graph feature returns `UNEXECUTABLE`
-with a private diagnostic. Physical projections, memory, unsupported models
-and multiple digital drivers remain outside this profile. The private physical
-Preview uses CircuitGraph 1.0–1.2.
+Supported settings include switch `state`, declared boolean contact controls,
+initial levels for isolated scalar inputs, gate `delay` and clock `frequency`.
+Timing uses exact whole nanoseconds. Configuration uses the
+[build and start guide](../guides/getting-started.md). Hardware returns
+`UNEXECUTABLE` with a private diagnostic for an unknown native binding or
+unsupported graph feature. Preview can report `UNSUPPORTED` for a bound
+physical part outside the bounded DC model. Authored memory execution and
+multiple digital drivers remain unavailable.
 
 On Windows, the native service starts one hash-verified worker for the
 dedicated preview lane and checks an empty CNP exchange before reporting

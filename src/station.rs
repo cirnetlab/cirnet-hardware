@@ -393,14 +393,10 @@ impl StationHub {
                 return Err(Code::InvalidState);
             }
             inner.compiled = None;
-            let supported = match graph["schema_version"].as_str() {
-                Some("1.3") => graph["instances"].is_array() && graph["nets"].is_array(),
-                Some("1.0" | "1.1" | "1.2") => {
-                    graph["modules"].is_array() && graph["connections"].is_array()
-                }
-                _ => false,
-            };
-            if !supported {
+            if graph["schema_version"] != "1.3"
+                || !graph["instances"].is_array()
+                || !graph["nets"].is_array()
+            {
                 return Err(Code::Unexecutable);
             }
             self.work_slots

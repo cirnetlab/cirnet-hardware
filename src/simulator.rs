@@ -138,12 +138,7 @@ impl Simulator {
         Ok(CompiledPlan {
             owner: self.identity,
             generation: NEXT_ID.fetch_add(1, Ordering::Relaxed),
-            plan: Arc::new(compiler::compile(
-                graph,
-                &self.registry,
-                &self.catalog,
-                preview,
-            )?),
+            plan: Arc::new(compiler::compile(graph, &self.catalog, preview)?),
         })
     }
 
@@ -235,10 +230,17 @@ impl Simulator {
         // prepares the preview validators and proves that the child can reply.
         self.preview.with_lane(|lane| lane.connect(&self.worker))?;
         self.preview(&json!({
-            "schema_version": "1.0",
+            "schema_version": "1.3",
             "circuit_id": "preview-readiness",
-            "modules": [],
-            "connections": [],
+            "provenance": {
+                "kind": "native",
+                "project_id": "preview",
+                "manifest_sha256": "0".repeat(64),
+                "schematic_id": "preview",
+                "resources": [{"id":"preview","kind":"schematic","sha256":"0".repeat(64)}]
+            },
+            "instances": [],
+            "nets": [],
         }))?;
         Ok(())
     }

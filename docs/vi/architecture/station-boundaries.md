@@ -44,20 +44,22 @@ Với trạm vật lý đã được nghiệm thu, Start yêu cầu quyền th�
 
 Dữ liệu NCAP số đi trong `OperationReply.capture_payload`. `result_json` đi kèm chứa siêu dữ liệu. Kiểm thử phần mềm, trình điều khiển thử nghiệm và mô phỏng RTL không chứng nhận bảo vệ điện, ABI phần cứng, thu nhận tín hiệu thật hoặc thời gian đáp ứng.
 
-`ConfigureVirtualCircuit` nhận mạng số và xung nhịp một bit của CircuitGraph
-1.3 với mã loại logic trong danh mục Simulator hoặc linh kiện thư viện native
-đã được ánh xạ tường minh. Hardware kiểm tra DTO Contracts đã đóng băng và biên
-dịch các đầu cuối mạng đã khai báo thành kế hoạch CNP hiện có. Ánh xạ ghim ID,
+`ConfigureVirtualCircuit` và Preview nội bộ nhận CircuitGraph 1.3 có nguồn gốc
+từ dự án native. Hardware kiểm tra dữ liệu qua DTO Contracts đã chọn và biên
+dịch mạng số, xung nhịp một bit hoặc kết nối cụm lắp ráp tường minh thành kế
+hoạch CNP hiện có. Yêu cầu dùng CircuitGraph 1.0–1.2 bị từ chối. Ánh xạ ghim ID,
 phiên bản và SHA-256 của tài nguyên thư viện, ID và revision linh kiện, biến thể
 và ánh xạ cổng một-một. Tên tín hiệu giữ ID thể hiện và ID cổng của tài liệu gốc
 và dành dấu `.` làm ký tự phân cách.
 
-Profile số native hỗ trợ điều khiển `state` của công tắc, mức ban đầu cho đầu vào
-một bit cô lập, tham số `delay` theo giây biểu diễn chính xác số nano giây nguyên
-và `frequency` theo hertz cho chu kỳ nguyên nano giây. Xem [hướng dẫn cấu hình](../guides/getting-started.md).
-Định danh native thiếu ánh xạ hoặc tính năng ngoài profile trả về `UNEXECUTABLE`
-kèm mã chẩn đoán nội bộ. Bản chiếu vật lý, bộ nhớ, model chưa được hỗ trợ và
-mạng nhiều nguồn số nằm ngoài profile. Preview vật lý nội bộ dùng CircuitGraph 1.0–1.2.
+Các thiết lập được hỗ trợ gồm `state` của công tắc, điều khiển tiếp điểm kiểu
+boolean đã khai báo, mức ban đầu cho đầu vào một bit cô lập, `delay` của cổng
+logic và `frequency` của nguồn xung. Thời gian dùng số nano giây nguyên chính
+xác. Xem [hướng dẫn cấu hình](../guides/getting-started.md). Hardware trả về
+`UNEXECUTABLE` kèm mã chẩn đoán nội bộ khi thiếu ánh xạ native hoặc gặp tính
+năng ngoài phạm vi. Preview có thể báo `UNSUPPORTED` cho linh kiện vật lý đã
+ánh xạ nhưng nằm ngoài mô hình DC giới hạn. Thực thi bộ nhớ do người dùng tạo
+và mạng nhiều nguồn số vẫn chưa khả dụng.
 
 Trên Windows, dịch vụ native khởi động một worker đã xác minh SHA-256 cho
 lane preview chuyên biệt và kiểm tra một lượt trao đổi CNP với đồ thị rỗng
