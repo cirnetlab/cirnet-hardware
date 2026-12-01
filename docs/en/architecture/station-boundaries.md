@@ -28,6 +28,13 @@ Use the [Lab-First Architecture](https://github.com/cirnetlab/cirnet-rules/blob/
 
 ## Station behavior
 
+The Phase 03 canonical compiler resolves trusted native component bindings
+and explicit assembly bonds before reusing the existing bounded DC and
+digital plan builder. Board contacts meet only at declared nodes. A
+component-to-contact link names both endpoints. This path serves simulated
+preview and execution. Physical station safety still uses observed topology
+and independent authorization.
+
 | Station | Current behavior |
 | --- | --- |
 | Virtual | Each experiment has an independent session. The `cpp` backend uses supervised native workers selected by SHA-256. It exposes four Logic Analyzer channels and zero Scope or Generator channels. `ngspice` reports unavailable. |

@@ -6,6 +6,8 @@
 
 ### Added
 
+- Compile canonical CircuitGraph 1.3 assembly connections and explicit board nodes into the existing bounded DC Simulator plan.
+
 - Bind revision-pinned native components and ports to existing virtual digital models using a digest-verified station configuration.
 - Compile validated CircuitGraph 1.3 scalar digital nets with selected catalog model IDs for virtual station execution.
 

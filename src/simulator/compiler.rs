@@ -1,6 +1,8 @@
 use super::{SimError, native_models::NativeModels, physical::Physical};
 use cirnet_contracts_native::{
-    circuit_graph::{CircuitGraphV13, Instance, Provenance},
+    circuit_graph::{
+        CircuitGraphV13, Instance, Physical as PhysicalDesign, PhysicalEndpoint, Provenance,
+    },
     validation::Registry,
     wire_json,
 };
@@ -111,8 +113,10 @@ impl Catalog {
             let descriptor = self
                 .signals
                 .get(&model.kind)
-                .filter(|descriptor| {
-                    descriptor["execution"] == "DIGITAL" && !self.parts.contains_key(&model.kind)
+                .filter(|descriptor| match descriptor["execution"].as_str() {
+                    Some("DIGITAL") => !self.parts.contains_key(&model.kind),
+                    Some("DC_DIGITAL") => self.parts.contains_key(&model.kind),
+                    _ => false,
                 })
                 .ok_or_else(|| {
                     format!("Native binding selects unsupported model {}", model.kind)
@@ -123,7 +127,7 @@ impl Catalog {
                 kind: &model.kind,
                 raw: &Value::Null,
                 properties: &Value::Null,
-                part: None,
+                part: self.parts.get(&model.kind),
                 model_ports: Some(&model.ports),
             };
             let mut builder = Builder::default();
@@ -532,6 +536,12 @@ struct Nets {
 }
 
 impl Nets {
+    fn new_node(&mut self) -> usize {
+        let index = self.parent.len();
+        self.parent.push(index);
+        index
+    }
+
     fn register(
         &mut self,
         name: &str,
@@ -588,11 +598,15 @@ impl Nets {
     ) -> Result<(), SimError> {
         let a = self.register(a, modules, catalog, ports)?;
         let b = self.register(b, modules, catalog, ports)?;
+        self.bond_nodes(a, b);
+        Ok(())
+    }
+
+    fn bond_nodes(&mut self, a: usize, b: usize) {
         let (a, b) = (self.root(a), self.root(b));
         if a != b {
             self.parent[a.max(b)] = a.min(b);
         }
-        Ok(())
     }
 
     fn groups(mut self) -> Vec<Vec<String>> {
@@ -614,6 +628,36 @@ pub(super) fn split_endpoint(value: &str) -> Result<(&str, &str), SimError> {
         .split_once('.')
         .filter(|(_, pin)| !pin.contains('.'))
         .ok_or(SimError::Unexecutable)
+}
+
+fn part_connections(
+    module: &Module<'_>,
+    mut bond: impl FnMut(&str, &str) -> Result<(), SimError>,
+) -> Result<(), SimError> {
+    if let Some(part) = module.part {
+        for internal in array(&part["internalConnections"]) {
+            if let Some(when) = internal.get("when") {
+                let key = text(&when["property"])?;
+                let actual = module
+                    .property(key)
+                    .unwrap_or(&part["editor"]["defaults"][key]);
+                let expected = &when["equals"];
+                if actual != expected
+                    && !matches!((actual.as_f64(), expected.as_f64()), (Some(a), Some(b)) if a == b)
+                {
+                    continue;
+                }
+            }
+            let Some((first, rest)) = array(&internal["pins"]).split_first() else {
+                return Err(SimError::Unexecutable);
+            };
+            let first = module.pin(text(first)?);
+            for pin in rest {
+                bond(&first, &module.pin(text(pin)?))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn resolve(
@@ -641,34 +685,9 @@ fn resolve(
                 )?;
             }
         }
-        if let Some(part) = module.part {
-            for internal in array(&part["internalConnections"]) {
-                if let Some(when) = internal.get("when") {
-                    let key = text(&when["property"])?;
-                    let actual = module
-                        .property(key)
-                        .unwrap_or(&part["editor"]["defaults"][key]);
-                    let expected = &when["equals"];
-                    if actual != expected
-                        && !matches!((actual.as_f64(), expected.as_f64()), (Some(a), Some(b)) if a == b)
-                    {
-                        continue;
-                    }
-                }
-                let Some((first, rest)) = array(&internal["pins"]).split_first() else {
-                    return Err(SimError::Unexecutable);
-                };
-                for pin in rest {
-                    nets.bond(
-                        &module.pin(text(first)?),
-                        &module.pin(text(pin)?),
-                        indexed,
-                        catalog,
-                        ports,
-                    )?;
-                }
-            }
-        }
+        part_connections(module, |first, second| {
+            nets.bond(first, second, indexed, catalog, ports)
+        })?;
     }
     let mut edges = HashSet::new();
     for connection in array(&graph["connections"]) {
@@ -709,11 +728,7 @@ pub(super) fn compile(
     preview: bool,
 ) -> Result<Plan, SimError> {
     if graph["schema_version"] == "1.3" {
-        return if preview {
-            Err(SimError::Unexecutable)
-        } else {
-            compile_logical(graph, catalog)
-        };
+        return compile_canonical(graph, catalog, preview);
     }
     let modules = graph["modules"].as_array().ok_or(SimError::Unexecutable)?;
     let connections = graph["connections"]
@@ -775,7 +790,7 @@ pub(super) fn compile(
     finish_plan(builder, &groups, physical, &indexed)
 }
 
-fn compile_logical(graph: &Value, catalog: &Catalog) -> Result<Plan, SimError> {
+fn compile_canonical(graph: &Value, catalog: &Catalog, preview: bool) -> Result<Plan, SimError> {
     let instances = graph["instances"]
         .as_array()
         .ok_or(SimError::Unexecutable)?;
@@ -803,7 +818,11 @@ fn compile_logical(graph: &Value, catalog: &Catalog) -> Result<Plan, SimError> {
         Provenance::Legacy { .. } => None,
     };
     let native = libraries.is_some();
-    if graph.physical.is_some() || graph.memory.iter().flatten().next().is_some() {
+    if preview && !native {
+        return Err(SimError::Unexecutable);
+    }
+    let physical = graph.physical.as_ref();
+    if graph.memory.iter().flatten().next().is_some() || physical.is_some() && !native {
         return Err(if native {
             SimError::UnsupportedGraphFeature
         } else {
@@ -839,7 +858,24 @@ fn compile_logical(graph: &Value, catalog: &Catalog) -> Result<Plan, SimError> {
     let mut builder = Builder::default();
     let mut declared = HashSet::new();
     let mut clock_ports = HashSet::new();
-    for instance in &graph.instances {
+    let mut modules = Vec::with_capacity(graph.instances.len());
+    let settings = graph
+        .instances
+        .iter()
+        .map(|instance| {
+            if native {
+                let model = catalog.native_models.resolve(&instance.component)?;
+                native_settings(
+                    instance,
+                    &model.kind,
+                    controls.get(instance.id.as_str()).copied(),
+                )
+            } else {
+                migrated_settings(instance)
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    for (instance, settings) in graph.instances.iter().zip(&settings) {
         let bound = if let Some(libraries) = &libraries {
             if instance
                 .component
@@ -866,26 +902,24 @@ fn compile_logical(graph: &Value, catalog: &Catalog) -> Result<Plan, SimError> {
         if native && instance.id.contains('.') {
             return Err(SimError::UnsupportedGraphFeature);
         }
-        if instance.id.contains('.')
-            || catalog.parts.contains_key(kind)
-            || !matches!(descriptor["execution"].as_str(), Some("DIGITAL" | "VISUAL"))
-        {
+        let part = catalog.parts.get(kind);
+        let supported = match descriptor["execution"].as_str() {
+            Some("DIGITAL" | "VISUAL") => part.is_none(),
+            Some("DC_DIGITAL") => native && physical.is_some() && part.is_some(),
+            _ => false,
+        };
+        if instance.id.contains('.') || !supported {
             return Err(SimError::Unexecutable);
         }
-        let settings = if native {
-            native_settings(instance, kind, controls.get(instance.id.as_str()).copied())?
-        } else {
-            migrated_settings(instance)?
-        };
         let module = Module {
             id: &instance.id,
             kind,
             raw: &Value::Null,
-            properties: &settings,
-            part: None,
+            properties: settings,
+            part,
             model_ports: bound.map(|model| &model.ports),
         };
-        builder.module(&module, false)?;
+        builder.module(&module, preview)?;
         if bound.is_some_and(|model| model.ports.len() != instance.ports.len()) {
             return Err(SimError::UnsupportedGraphFeature);
         }
@@ -924,13 +958,19 @@ fn compile_logical(graph: &Value, catalog: &Catalog) -> Result<Plan, SimError> {
             }
             declared.insert(endpoint);
         }
+        modules.push(module);
     }
-    let connected_inputs: HashSet<_> = graph
-        .nets
+    let indexed: HashMap<_, _> = modules.iter().map(|module| (module.id, module)).collect();
+    let groups = if let Some(physical) = physical {
+        resolve_assembly(physical, &graph, &indexed, catalog, &builder.ports)?
+    } else {
+        resolve_logical(&graph, native, &clock_ports, &builder.ports)?
+    };
+    let connected_inputs: HashSet<_> = groups
         .iter()
-        .filter(|net| net.terminals.len() > 1)
-        .flat_map(|net| net.terminals.iter())
-        .map(|terminal| (&terminal.instance, &terminal.port))
+        .filter(|group| group.len() > 1)
+        .flatten()
+        .map(String::as_str)
         .collect();
     for input in graph.inputs.iter().flatten() {
         let endpoint = format!("{}.{}", input.instance, input.id);
@@ -942,7 +982,7 @@ fn compile_logical(graph: &Value, catalog: &Catalog) -> Result<Plan, SimError> {
         };
         if native {
             if builder.ports.direction(&endpoint) != Some(Direction::Input)
-                || connected_inputs.contains(&(&input.instance, &input.id))
+                || connected_inputs.contains(endpoint.as_str())
             {
                 return Err(SimError::UnsupportedGraphFeature);
             }
@@ -955,23 +995,39 @@ fn compile_logical(graph: &Value, catalog: &Catalog) -> Result<Plan, SimError> {
         }
     }
 
-    // Terminal membership is authoritative. Schematic geometry and optional
-    // directed edges do not establish the direction of signal propagation.
+    let physical = Physical::compile(&modules, &groups, &builder.ports.ids)?;
+    let mut plan = finish_plan(builder, &groups, physical, &indexed)?;
+    // A worker model can contain internal pins beyond those in the exchange.
+    plan.ids.retain(|endpoint, _| declared.contains(endpoint));
+    plan.sources
+        .retain(|endpoint, _| declared.contains(endpoint));
+    plan.clocks.retain(|clock| declared.contains(&clock.name));
+    plan.probes.retain(|endpoint| declared.contains(endpoint));
+    Ok(plan)
+}
+
+fn resolve_logical(
+    graph: &CircuitGraphV13,
+    native: bool,
+    clock_ports: &HashSet<String>,
+    ports: &Ports,
+) -> Result<Vec<Vec<String>>, SimError> {
+    // Terminal membership is authoritative for a schematic with no assembly.
     let mut groups = Vec::with_capacity(graph.nets.len());
-    for net in graph.nets {
+    for net in &graph.nets {
         if !matches!(net.domain.as_deref(), None | Some("digital" | "clock")) {
             return Err(SimError::Unexecutable);
         }
         let mut group: Vec<_> = net
             .terminals
-            .into_iter()
+            .iter()
             .map(|terminal| format!("{}.{}", terminal.instance, terminal.port))
             .collect();
         if native
             && group.iter().any(|endpoint| match net.domain.as_deref() {
                 Some("digital") => clock_ports.contains(endpoint),
                 Some("clock") => {
-                    builder.ports.direction(endpoint) == Some(Direction::Output)
+                    ports.direction(endpoint) == Some(Direction::Output)
                         && !clock_ports.contains(endpoint)
                 }
                 _ => false,
@@ -982,14 +1038,166 @@ fn compile_logical(graph: &Value, catalog: &Catalog) -> Result<Plan, SimError> {
         group.sort();
         groups.push(group);
     }
-    let mut plan = finish_plan(builder, &groups, None, &HashMap::new())?;
-    // A worker model can contain internal pins beyond those in the exchange.
-    plan.ids.retain(|endpoint, _| declared.contains(endpoint));
-    plan.sources
-        .retain(|endpoint, _| declared.contains(endpoint));
-    plan.clocks.retain(|clock| declared.contains(&clock.name));
-    plan.probes.retain(|endpoint| declared.contains(endpoint));
-    Ok(plan)
+    Ok(groups)
+}
+
+fn resolve_assembly(
+    design: &PhysicalDesign,
+    graph: &CircuitGraphV13,
+    indexed: &HashMap<&str, &Module<'_>>,
+    catalog: &Catalog,
+    ports: &Ports,
+) -> Result<Vec<Vec<String>>, SimError> {
+    let jumpers = design.jumpers.as_deref().unwrap_or_default();
+    let links = design.links.as_deref().unwrap_or_default();
+    if design.instances.len() > MAX_INSTANCES
+        || design
+            .boards
+            .iter()
+            .map(|board| board.contacts.len())
+            .sum::<usize>()
+            > MAX_LOGICAL_PORTS
+        || jumpers.len() + links.len() > MAX_CONNECTIONS
+        || design
+            .mounts
+            .iter()
+            .map(|mount| mount.contacts.len())
+            .sum::<usize>()
+            > MAX_CONNECTIONS
+    {
+        return Err(SimError::GraphLimit);
+    }
+
+    // An assembly is electrically independent of the reference schematic.
+    // The schematic identifies modeled ports, while assembly bonds determine the nets.
+    let mut placements = HashMap::new();
+    let mut placed = HashSet::new();
+    for placement in &design.instances {
+        if let Some(instance) = placement.schematic_instance.as_deref() {
+            if !placed.insert(instance) {
+                return Err(SimError::UnsupportedGraphFeature);
+            }
+            placements.insert(placement.id.as_str(), (instance, placement));
+        }
+    }
+    if placed.len() != indexed.len() {
+        return Err(SimError::UnsupportedGraphFeature);
+    }
+
+    let mut nets = Nets::default();
+    for name in ports.ids.keys() {
+        nets.register(name, indexed, catalog, ports)?;
+    }
+    for module in indexed.values() {
+        part_connections(module, |a, b| nets.bond(a, b, indexed, catalog, ports))?;
+    }
+    let mut contacts = HashMap::new();
+    for board in &design.boards {
+        let mut board_nodes = HashMap::new();
+        for contact in &board.contacts {
+            let node = match &contact.node {
+                Some(node) => *board_nodes.entry(node).or_insert_with(|| nets.new_node()),
+                None => nets.new_node(),
+            };
+            contacts.insert((board.instance.as_str(), contact.id.as_str()), node);
+        }
+    }
+    let contact = |board: &str, contact: &str| {
+        contacts
+            .get(&(board, contact))
+            .copied()
+            .ok_or(SimError::Unexecutable)
+    };
+    let logical: HashMap<_, _> = graph
+        .instances
+        .iter()
+        .map(|instance| (instance.id.as_str(), &instance.component))
+        .collect();
+    let mut occupied = HashSet::new();
+    for mount in &design.mounts {
+        let &(instance, placement) = placements
+            .get(mount.instance.as_str())
+            .ok_or(SimError::UnsupportedGraphFeature)?;
+        if placement.package.is_none() || placement.component.as_ref() != Some(logical[instance]) {
+            return Err(SimError::UnsupportedGraphFeature);
+        }
+        let pins: HashMap<_, _> = placement
+            .terminal_ports
+            .iter()
+            .flatten()
+            .map(|binding| (binding.terminal.as_str(), binding.port.as_str()))
+            .collect();
+        for binding in &mount.contacts {
+            if !occupied.insert((mount.board.as_str(), binding.contact.as_str())) {
+                return Err(SimError::Unexecutable);
+            }
+            let port = pins
+                .get(binding.terminal.as_str())
+                .ok_or(SimError::UnsupportedGraphFeature)?;
+            let term = nets
+                .endpoints
+                .get(&format!("{instance}.{port}"))
+                .copied()
+                .ok_or(SimError::UnsupportedGraphFeature)?;
+            nets.bond_nodes(term, contact(&mount.board, &binding.contact)?);
+        }
+    }
+    for wire in jumpers {
+        nets.bond_nodes(
+            contact(&wire.start.board, &wire.start.contact)?,
+            contact(&wire.end.board, &wire.end.contact)?,
+        );
+    }
+    let resolve = |endpoint: &PhysicalEndpoint, nets: &Nets| match endpoint {
+        PhysicalEndpoint::Contact { board, contact: id } => contact(board, id),
+        PhysicalEndpoint::Port { instance, port } => {
+            let (authored, _) = placements
+                .get(instance.as_str())
+                .ok_or(SimError::Unexecutable)?;
+            nets.endpoints
+                .get(&format!("{authored}.{port}"))
+                .copied()
+                .ok_or(SimError::Unexecutable)
+        }
+    };
+    for link in links {
+        nets.bond_nodes(resolve(&link.start, &nets)?, resolve(&link.end, &nets)?);
+    }
+    let domains: HashMap<_, _> = graph
+        .instances
+        .iter()
+        .flat_map(|instance| {
+            let dc = indexed[instance.id.as_str()].part.is_some();
+            instance.ports.iter().map(move |port| {
+                (
+                    format!("{}.{}", instance.id, port.id),
+                    (port.domain.as_deref(), dc),
+                )
+            })
+        })
+        .collect();
+    let groups = nets.groups();
+    for group in groups.iter().filter(|group| group.len() > 1) {
+        let mut non_dc = None;
+        for endpoint in group {
+            let Some(&(Some(domain), dc)) = domains.get(endpoint) else {
+                return Err(SimError::Unexecutable);
+            };
+            if domain == "mixed" {
+                return Err(SimError::MixedSignalUnavailable);
+            }
+            if !dc {
+                let domain = if domain == "clock" { "digital" } else { domain };
+                if non_dc
+                    .replace(domain)
+                    .is_some_and(|previous| previous != domain)
+                {
+                    return Err(SimError::Unexecutable);
+                }
+            }
+        }
+    }
+    Ok(groups)
 }
 
 fn migrated_settings(instance: &Instance) -> Result<Value, SimError> {
@@ -1022,21 +1230,25 @@ fn native_settings(
 ) -> Result<Value, SimError> {
     let mut settings = json!({});
     if let Some(state) = state {
-        if !matches!(kind, "DIGITAL_SWITCH" | "DIGITAL_INPUT" | "INPUT") {
-            return Err(SimError::UnsupportedGraphFeature);
-        }
-        settings["value"] = match state {
-            "0" => json!(0),
-            "1" => json!(1),
+        let level = match state {
+            "0" => false,
+            "1" => true,
             _ => return Err(SimError::UnsupportedGraphFeature),
         };
+        match kind {
+            "DC_SUPPLY" => settings["power_on"] = json!(level),
+            "DIGITAL_SWITCH" | "DIGITAL_INPUT" | "INPUT" => {
+                settings["value"] = json!(u8::from(level))
+            }
+            _ => return Err(SimError::UnsupportedGraphFeature),
+        }
     }
     for parameter in instance.parameters.iter().flatten() {
         if parameter.tolerance_ppm.unwrap_or_default() != 0 {
             return Err(SimError::UnsupportedGraphFeature);
         }
         match (kind, parameter.id.as_str(), parameter.unit.as_str()) {
-            ("AND" | "OR" | "XOR" | "NOT" | "74HC08", "delay", "second") => {
+            ("AND" | "OR" | "XOR" | "NOT" | "74HC08" | "SN74HC08N", "delay", "second") => {
                 settings["delay_ns"] = json!(
                     exact_scaled_integer(&parameter.value, 9)
                         .filter(|delay| *delay <= 1_000_000_000)
@@ -1050,6 +1262,14 @@ fn native_settings(
                         .filter(|frequency| 1_000_000_000 % frequency == 0)
                         .ok_or(SimError::UnsupportedGraphFeature)?
                 );
+            }
+            ("DC_SUPPLY", "voltage", "volt") => {
+                settings["voltage"] = serde_json::from_str(&parameter.value)
+                    .map_err(|_| SimError::UnsupportedGraphFeature)?;
+            }
+            ("RESISTOR_AXIAL", "resistance", "ohm") => {
+                settings["resistanceOhms"] = serde_json::from_str(&parameter.value)
+                    .map_err(|_| SimError::UnsupportedGraphFeature)?;
             }
             _ => return Err(SimError::UnsupportedGraphFeature),
         }

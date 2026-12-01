@@ -199,6 +199,119 @@ fn canonical_runtime_rejects_graphs_without_supported_bindings() {
 
 #[test]
 #[ignore = "requires the pinned Contracts resources and worker"]
+fn native_physical_links_drive_the_existing_dc_series_model() {
+    let bindings = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/rpc/fixtures/native-dc-model-bindings.json");
+    let digest = format!("{:x}", Sha256::digest(std::fs::read(&bindings).unwrap()));
+    let simulator = simulator()
+        .with_native_model_bindings(&bindings, &digest)
+        .unwrap();
+    let library = json!({"id":"bench-library","version":"r1","sha256":"a".repeat(64)});
+    let component = |id: &str| {
+        json!({
+            "library":library, "component_id":id,"revision":"r1","variant":"bench"
+        })
+    };
+    let port = |id: &str, domain: &str| {
+        json!({
+            "id":id,"domain":domain,"direction":"inout","width":1
+        })
+    };
+    let placement = |id: &str, schematic: Option<&str>| {
+        let mut row =
+            json!({"id":id,"translation_mm":[0,0,0],"rotation_xyzw":[0,0,0,1],"scale":[1,1,1]});
+        if let Some(schematic) = schematic {
+            row["schematic_instance"] = json!(schematic);
+        }
+        row
+    };
+    let terminal =
+        |instance: &str, port: &str| json!({"kind":"port","instance":instance,"port":port});
+    let contact = |id: &str| json!({"kind":"contact","board":"bench","contact":id});
+    let mut graph = json!({
+        "schema_version":"1.3","circuit_id":"native-dc",
+        "provenance":{"kind":"native","project_id":"bench","manifest_sha256":"b".repeat(64),
+            "schematic_id":"drawing","assembly_id":"layout","resources":[
+                {"id":"bench-library","kind":"library","sha256":"a".repeat(64)},
+                {"id":"drawing","kind":"schematic","sha256":"c".repeat(64)},
+                {"id":"layout","kind":"assembly","sha256":"d".repeat(64)}
+            ]},
+        "instances":[
+            {"id":"PS","component":component("supply"),"ports":[port("positive","power"),port("ground","ground")],
+             "parameters":[{"id":"voltage","value":"5","unit":"volt"}]},
+            {"id":"R","component":component("resistor"),"ports":[port("first","analog"),port("second","analog")],
+             "parameters":[{"id":"resistance","value":"330","unit":"ohm"}]},
+            {"id":"L","component":component("indicator"),"ports":[port("anode","analog"),port("cathode","analog")]}
+        ],
+        "nets":[],
+        "physical":{
+            "instances":[placement("bench",None),placement("power",Some("PS")),
+                placement("series",Some("R")),placement("lamp",Some("L"))],
+            "boards":[{"instance":"bench","id":"board","revision":"r1","contacts":[
+                {"id":"A","node":"rail","position_mm":[0,0,0]},
+                {"id":"B","node":"rail","position_mm":[1,0,0]}
+            ]}],
+            "mounts":[],
+            "links":[
+                {"id":"power-wire","start":terminal("power","positive"),"end":contact("A")},
+                {"id":"feed-wire","start":contact("B"),"end":terminal("series","first")},
+                {"id":"series-wire","start":terminal("series","second"),"end":terminal("lamp","anode")},
+                {"id":"return-wire","start":terminal("lamp","cathode"),"end":terminal("power","ground")}
+            ]
+        }
+    });
+    let result = simulator.preview(&graph).unwrap();
+    assert_eq!(result["device_states"]["PS"]["state"], "POWERED");
+    assert_eq!(result["device_states"]["L"]["state"], "ON");
+    assert_eq!(result["device_states"]["R"]["resistanceOhms"], 330);
+    let legacy = json!({
+        "schema_version":"1.1","circuit_id":"ref-dc",
+        "modules":[{"id":"PS","type":"DC_SUPPLY","properties":{"voltage":5}},
+            {"id":"R","type":"RESISTOR_AXIAL","properties":{"resistance_ohm":330}},
+            {"id":"L","type":"LED_LTL307EE"}],
+        "connections":[{"source":"PS.PLUS","destination":"R.A"},
+            {"source":"R.B","destination":"L.A"},{"source":"L.K","destination":"PS.MINUS"}]
+    });
+    assert_eq!(
+        result["device_states"],
+        simulator.preview(&legacy).unwrap()["device_states"]
+    );
+    let physical = &mut graph["physical"];
+    let resistor = &mut physical["instances"][2];
+    resistor["parent"] = json!("bench");
+    resistor["component"] = component("resistor");
+    resistor["package"] = json!({"id":"axial","revision":"r1"});
+    resistor["terminal_ports"] = json!([{"terminal":"wire-p1","port":"first"}]);
+    physical["mounts"] = json!([{
+        "instance":"series","board":"bench","mode":"rigid",
+        "contacts":[{"terminal":"wire-p1","contact":"B"}]
+    }]);
+    physical["links"].as_array_mut().unwrap().remove(1);
+    assert_eq!(
+        simulator.preview(&graph).unwrap()["device_states"],
+        result["device_states"]
+    );
+    let mut unresolved = graph.clone();
+    unresolved["physical"]["mounts"][0]["contacts"][0]["terminal"] = json!("first");
+    assert!(matches!(
+        simulator.preview(&unresolved),
+        Err(SimError::UnsupportedGraphFeature)
+    ));
+    // Hole coordinates are immaterial. Only a declared common node closes the circuit.
+    graph["physical"]["boards"][0]["contacts"][1]
+        .as_object_mut()
+        .unwrap()
+        .remove("node");
+    assert_eq!(
+        simulator.preview(&graph).unwrap()["device_states"]["L"]["state"],
+        "OFF"
+    );
+    assert!(simulator.compile(&graph).is_ok());
+    simulator.shutdown().unwrap();
+}
+
+#[test]
+#[ignore = "requires the pinned Contracts resources and worker"]
 fn preview_projects_powered_dc_and_reports_unsupported_parts() {
     let simulator = simulator();
     let graph = json!({

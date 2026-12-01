@@ -26,8 +26,8 @@ jobs:
         shell: pwsh
         working-directory: cirnet-hardware
     env:
-      CONTRACTS_REVISION: ${{ inputs.contracts_revision || 'f4c51a718cf5b1185a38f20cbd55c9769f0cf110' }}
-      SIMULATOR_REVISION: ${{ inputs.simulator_revision || '2ffc399572cde25d4413e9b87cd12c59e751452a' }}
+      CONTRACTS_REVISION: ${{ inputs.contracts_revision || '602b6b29c73d7d384386f2e3a8248c766bf3f3fd' }}
+      SIMULATOR_REVISION: ${{ inputs.simulator_revision || '526d516d36021da7cf68e753698ffe6854bb5a5c' }}
     steps:
       - name: Validate dependency revisions and access
         working-directory: .
@@ -44,14 +44,14 @@ jobs:
       - uses: actions/checkout@v5
         with:
           repository: cirnetlab/cirnet-contracts
-          ref: ${{ inputs.contracts_revision || 'f4c51a718cf5b1185a38f20cbd55c9769f0cf110' }}
+          ref: ${{ env.CONTRACTS_REVISION }}
           path: cirnet-contracts
           token: ${{ secrets.CIRNET_DEPENDENCIES_READ_TOKEN || secrets.CIRNET_READ_TOKEN }}
           persist-credentials: false
       - uses: actions/checkout@v5
         with:
           repository: cirnetlab/cirnet-simulator
-          ref: ${{ inputs.simulator_revision || '2ffc399572cde25d4413e9b87cd12c59e751452a' }}
+          ref: ${{ env.SIMULATOR_REVISION }}
           path: cirnet-simulator
           token: ${{ secrets.CIRNET_DEPENDENCIES_READ_TOKEN || secrets.CIRNET_READ_TOKEN }}
           persist-credentials: false

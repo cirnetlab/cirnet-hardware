@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "bindings": [
+    {
+      "component": {
+        "library": {"id":"bench-library","version":"r1","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+        "component_id":"supply","revision":"r1","variant":"bench"
+      },
+      "model":"DC_SUPPLY",
+      "ports":{"PLUS":"positive","MINUS":"ground"}
+    },
+    {
+      "component": {
+        "library": {"id":"bench-library","version":"r1","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+        "component_id":"resistor","revision":"r1","variant":"bench"
+      },
+      "model":"RESISTOR_AXIAL",
+      "ports":{"A":"first","B":"second"}
+    },
+    {
+      "component": {
+        "library": {"id":"bench-library","version":"r1","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+        "component_id":"indicator","revision":"r1","variant":"bench"
+      },
+      "model":"LED_LTL307EE",
+      "ports":{"A":"anode","K":"cathode"}
+    }
+  ]
+}

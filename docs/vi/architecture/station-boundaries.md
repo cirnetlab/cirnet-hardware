@@ -28,6 +28,13 @@ Dùng [kiến trúc Lab-First](https://github.com/cirnetlab/cirnet-rules/blob/ma
 
 ## Hành vi của trạm
 
+Trình biên dịch canonical Phase 03 phân giải liên kết linh kiện native đã
+xác minh và các kết nối cụm lắp ráp tường minh trước khi dùng lại bộ tạo kế
+hoạch DC và digital hiện có. Các tiếp điểm board chỉ thông nhau qua node
+được khai báo. Dây từ linh kiện đến board chỉ rõ cả hai đầu. Luồng này dùng
+cho xem trước và thực thi mô phỏng. An toàn trạm vật lý vẫn dùng topology
+quan sát và quyền điều khiển độc lập.
+
 | Trạm | Hành vi hiện tại |
 | --- | --- |
 | Ảo | Mỗi thí nghiệm có phiên độc lập. Backend `cpp` dùng các worker native được giám sát và xác minh SHA-256. Backend cung cấp bốn kênh Logic Analyzer, không có kênh Scope hoặc Generator. `ngspice` báo không khả dụng. |
