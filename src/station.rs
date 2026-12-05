@@ -554,15 +554,17 @@ impl StationHub {
                         Ok(CompleteCapture::Legacy(value))
                     }
                     Execution::Capture(capture) => {
-                        let (payload, count) =
-                            capture.encode(&aliases).map_err(WorkFailure::Simulation)?;
+                        let duration_ns = capture.duration_ns;
+                        let (payload, count) = capture
+                            .encode(&aliases, &job.cancel)
+                            .map_err(WorkFailure::Simulation)?;
                         let mut outcome = Outcome::new(
                             true,
                             Code::Ok,
                             State::Capturing.wire(),
                             json!({
                                 "available": true, "state":"COMPLETE",
-                                "duration_ns":capture.duration_ns, "sample_count":count,
+                                "duration_ns":duration_ns, "sample_count":count,
                             }),
                         );
                         outcome.capture_payload = payload;

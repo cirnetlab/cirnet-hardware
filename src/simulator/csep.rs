@@ -1,5 +1,6 @@
 //! Opt-in CSEP v1 client for a hash-pinned candidate package.
 
+pub(super) mod capture;
 mod wire;
 
 use super::{

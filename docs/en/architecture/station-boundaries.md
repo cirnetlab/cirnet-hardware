@@ -42,6 +42,8 @@ and independent authorization.
 | Virtual | Each experiment has an independent session. The `cpp` backend uses supervised native workers selected by SHA-256. It exposes four Logic Analyzer channels and zero Scope or Generator channels. `ngspice` reports unavailable. |
 | Physical | Missing driver reports `OFFLINE` or unavailable, zero slots and channels, and `hardware_applied=false`. Serial and USB-SPI remain placeholder adapters. |
 
+The CSEP capture adapter can write original typed observations into a provisional NCAP3 destination. The Station's current NCAP1 reply uses per-channel temporary streams and a bounded merge after successful worker completion. This keeps native ordering across nanosecond projection.
+
 For a qualified physical station, Start requires authorization, a fresh safe result, an executable plan for the exact station and experiment, and hardware evidence of protection and resource coverage. Bind endpoints to observed topology before applying infrastructure routing. The Physical Compiler preserves the student’s ICs and wiring. Guarded power and capture may follow only under the matching hardware permits. Safety, topology and functional correctness are separate decisions. An unknown component or a topology mismatch alone does not determine electrical safety.
 
 Digital NCAP bytes travel in `OperationReply.capture_payload`. The accompanying `result_json` contains metadata. Software tests, test drivers and RTL simulation do not certify electrical protection, a hardware ABI, real acquisition or timing.

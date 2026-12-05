@@ -1,8 +1,8 @@
 use super::{
     Execution, SimError,
     csep::{
-        Analysis, CsepError, CsepWorker, ModelEvent, ModelJob, NativeStatus, Observation,
-        ObservationKind, Placement,
+        Analysis, CsepError, CsepWorker, ModelJob, NativeStatus, Observation, ObservationKind,
+        Placement, capture::EventSpool,
     },
     csep_plan::Plan,
     protocol::{Inputs, transport_integer},
@@ -12,7 +12,7 @@ use cirnet_contracts_native::{
     validation::Registry,
 };
 use serde_json::{Map, Value, json};
-use std::{collections::BTreeSet, sync::atomic::AtomicBool, time::Duration};
+use std::{cell::RefCell, collections::BTreeSet, sync::atomic::AtomicBool, time::Duration};
 
 const MAX_PROBES: usize = 16;
 const MAX_POINTS: u32 = 100_000;
@@ -23,13 +23,14 @@ const NOMINAL_STEP: f64 = 0.2e-9;
 pub(crate) struct DigitalCapture {
     signals: Vec<String>,
     pub(crate) duration_ns: u64,
-    events: Vec<DigitalEvent>,
+    events: EventSpool,
 }
 
 impl DigitalCapture {
     pub(crate) fn encode(
-        &self,
+        self,
         aliases: &[(String, String)],
+        stop: &AtomicBool,
     ) -> Result<(Vec<u8>, usize), SimError> {
         let signals: Vec<_> = self
             .signals
@@ -44,29 +45,86 @@ impl DigitalCapture {
             .collect();
         let mut encoder = DigitalEncoder::new(&signals, self.duration_ns)
             .map_err(|_| SimError::ProtocolMismatch)?;
-        for event in &self.events {
-            encoder
-                .push(*event)
-                .map_err(|_| SimError::ProtocolMismatch)?;
-        }
+        self.visit(stop, |event| {
+            encoder.push(event).map_err(|_| SimError::ProtocolMismatch)
+        })?;
         encoder.finish().map_err(|_| SimError::ProtocolMismatch)
     }
 
     pub(super) fn into_json(self) -> Result<Value, SimError> {
-        let samples: Vec<_> = self
-            .events
-            .iter()
-            .map(|event| {
-                Ok(json!({
-                    "signal": self.signals[event.channel],
-                    "time_ns": event.time_ns,
-                    "value": logic_value(event.state)?,
-                }))
-            })
-            .collect::<Result<_, _>>()?;
-        Ok(
-            json!({"available":true,"state":"COMPLETE","duration_ns":self.duration_ns,"samples":samples}),
-        )
+        let duration = self.duration_ns;
+        let signals = self.signals.clone();
+        let mut samples = Vec::new();
+        self.visit(&AtomicBool::new(false), |event| {
+            samples.push(json!({
+                "signal": signals[event.channel],
+                "time_ns": event.time_ns,
+                "value": logic_value(event.state)?,
+            }));
+            Ok(())
+        })?;
+        Ok(json!({"available":true,"state":"COMPLETE","duration_ns":duration,"samples":samples}))
+    }
+
+    fn visit(
+        self,
+        stop: &AtomicBool,
+        mut output: impl FnMut(DigitalEvent) -> Result<(), SimError>,
+    ) -> Result<(), SimError> {
+        let mut last = vec![None; self.signals.len()];
+        let duration = self.duration_ns;
+        self.events.visit(stop, |event| {
+            if duration == 0 && event.seconds > 0.0 {
+                return Ok(());
+            }
+            let channel = usize::from(event.channel);
+            let ns = (event.seconds * 1e9).round() as u64;
+            if ns > duration || last[channel].is_none() && event.seconds != 0.0 {
+                return Err(SimError::ProtocolMismatch);
+            }
+            if last[channel] != Some(event.state) {
+                output(DigitalEvent {
+                    channel,
+                    time_ns: ns,
+                    state: event.state,
+                })?;
+                last[channel] = Some(event.state);
+            }
+            Ok(())
+        })?;
+        if last.contains(&None) {
+            return Err(SimError::ProtocolMismatch);
+        }
+        Ok(())
+    }
+}
+
+enum Provisional {
+    Preview {
+        states: Vec<Option<u8>>,
+        remaining: u32,
+    },
+    Run(EventSpool),
+}
+
+impl Provisional {
+    fn push(
+        &mut self,
+        channel: u16,
+        seconds: f64,
+        state: u8,
+        strength: u8,
+    ) -> Result<(), SimError> {
+        match self {
+            Self::Preview { states, remaining } => {
+                *remaining = remaining.checked_sub(1).ok_or(SimError::EventLimit)?;
+                if seconds == 0.0 {
+                    states[usize::from(channel)] = Some(state);
+                }
+                Ok(())
+            }
+            Self::Run(events) => events.push(channel, seconds, state, strength),
+        }
     }
 }
 
@@ -162,8 +220,18 @@ pub(super) fn execute(
             name,
         })
         .collect();
-    let mut native_events = Vec::new();
-    let mut physical_events = Vec::new();
+    let provisional = RefCell::new(if input.preview {
+        Provisional::Preview {
+            states: vec![None; chosen.len()],
+            remaining: event_limit,
+        }
+    } else {
+        Provisional::Run(EventSpool::new(
+            &std::env::temp_dir(),
+            chosen.len(),
+            event_limit,
+        )?)
+    });
     let mut native_count = 0;
     let mut rows = 0;
     let completion = worker
@@ -191,15 +259,12 @@ pub(super) fn execute(
                     for (channel, [output, supply], last) in &mut electrical {
                         let state = electrical_logic(row.values[*output].0, row.values[*supply].0);
                         if *last != Some(state) {
-                            if physical_events.len() >= event_limit as usize {
-                                return Err(SimError::EventLimit);
-                            }
-                            physical_events.push(ModelEvent {
-                                seconds: row.seconds,
-                                channel: *channel,
+                            provisional.borrow_mut().push(
+                                u16::from(*channel),
+                                row.seconds,
                                 state,
-                                strength: 0,
-                            });
+                                0,
+                            )?;
                             *last = Some(state);
                         }
                     }
@@ -208,18 +273,18 @@ pub(super) fn execute(
             },
             |chunk| {
                 native_count += chunk.len();
-                native_events.extend(
-                    chunk
-                        .iter()
-                        .filter(|event| {
-                            !plan
-                                .electrical
-                                .contains_key(chosen[usize::from(event.channel)])
-                        })
-                        .copied(),
-                );
-                if native_events.len() > event_limit as usize {
-                    return Err(SimError::EventLimit);
+                for event in chunk {
+                    if !plan
+                        .electrical
+                        .contains_key(chosen[usize::from(event.channel)])
+                    {
+                        provisional.borrow_mut().push(
+                            u16::from(event.channel),
+                            event.seconds,
+                            event.state,
+                            event.strength,
+                        )?;
+                    }
                 }
                 Ok(())
             },
@@ -228,29 +293,25 @@ pub(super) fn execute(
     if completion.event_count as usize != native_count || completion.sample_count as usize != rows {
         return Err(SimError::ProtocolMismatch);
     }
-    if native_events.len() + physical_events.len() > event_limit as usize {
-        return Err(SimError::EventLimit);
-    }
-    native_events.append(&mut physical_events);
-
-    if input.preview {
-        let mut values = Map::new();
-        for event in &native_events {
-            if event.seconds == 0.0 {
+    match provisional.into_inner() {
+        Provisional::Preview { states, .. } => {
+            let mut values = Map::new();
+            for (signal, state) in chosen.into_iter().zip(states) {
                 values.insert(
-                    chosen[usize::from(event.channel)].to_owned(),
-                    logic_value(event.state)?,
+                    signal.to_owned(),
+                    logic_value(state.ok_or(SimError::ProtocolMismatch)?)?,
                 );
             }
+            Ok(Execution::Json(
+                json!({"device_states": {}, "pin_values": values, "diagnostics": []}),
+            ))
         }
-        if values.len() != chosen.len() {
-            return Err(SimError::ProtocolMismatch);
-        }
-        return Ok(Execution::Json(
-            json!({"device_states": {}, "pin_values": values, "diagnostics": []}),
-        ));
+        Provisional::Run(events) => Ok(Execution::Capture(DigitalCapture {
+            signals: chosen.into_iter().map(str::to_owned).collect(),
+            duration_ns: duration,
+            events,
+        })),
     }
-    digital_capture(native_events, &chosen, duration).map(Execution::Capture)
 }
 
 fn electrical_logic(output: f64, supply: f64) -> u8 {
@@ -264,49 +325,6 @@ fn electrical_logic(output: f64, supply: f64) -> u8 {
     } else {
         2
     }
-}
-
-fn digital_capture(
-    mut events: Vec<ModelEvent>,
-    chosen: &[&str],
-    duration: u64,
-) -> Result<DigitalCapture, SimError> {
-    // NCAP1 carries integer ns. Order first by the original solver time so
-    // multiple transitions rounding to the same ns retain their order.
-    events.sort_by(|a, b| {
-        a.seconds
-            .total_cmp(&b.seconds)
-            .then(a.channel.cmp(&b.channel))
-    });
-    let mut samples = Vec::with_capacity(events.len());
-    let mut last = vec![None; chosen.len()];
-    for event in events {
-        if duration == 0 && event.seconds > 0.0 {
-            continue;
-        }
-        let channel = usize::from(event.channel);
-        let ns = (event.seconds * 1e9).round() as u64;
-        if ns > duration || last[channel].is_none() && event.seconds != 0.0 {
-            return Err(SimError::ProtocolMismatch);
-        }
-        if last[channel] == Some(event.state) {
-            continue; // NCAP1 carries logic values but not drive strength.
-        }
-        last[channel] = Some(event.state);
-        samples.push(DigitalEvent {
-            channel,
-            time_ns: ns,
-            state: event.state,
-        });
-    }
-    if last.contains(&None) {
-        return Err(SimError::ProtocolMismatch);
-    }
-    Ok(DigitalCapture {
-        signals: chosen.iter().map(|signal| (*signal).to_owned()).collect(),
-        duration_ns: duration,
-        events: samples,
-    })
 }
 
 fn logic_value(state: u8) -> Result<Value, SimError> {
@@ -342,31 +360,24 @@ mod tests {
 
     #[test]
     fn keeps_native_event_order_when_ncap_rounds_onto_one_nanosecond() {
-        let event = |seconds, channel, state| ModelEvent {
-            seconds,
-            channel,
-            state,
-            strength: 0,
+        let mut events = EventSpool::new(&std::env::temp_dir(), 2, 4).unwrap();
+        for (seconds, channel, state) in
+            [(0.0, 1, 0), (0.0, 0, 0), (29.5e-9, 0, 2), (29.85e-9, 0, 1)]
+        {
+            events.push(channel, seconds, state, 0).unwrap();
+        }
+        let result = DigitalCapture {
+            duration_ns: 100,
+            signals: vec!["chip.3".into(), "chip.6".into()],
+            events,
         };
-        let result = digital_capture(
-            vec![
-                event(0.0, 1, 0),
-                event(0.0, 0, 0),
-                event(29.5e-9, 0, 2),
-                event(29.85e-9, 0, 1),
-            ],
-            &["chip.3", "chip.6"],
-            100,
-        )
-        .unwrap();
-        let (payload, count) = result.encode(&[]).unwrap();
+        let (payload, count) = result.encode(&[], &AtomicBool::new(false)).unwrap();
         assert_eq!(count, 4);
-        let json = result.into_json().unwrap();
+        let decoded = capture::decode_digital(&payload).unwrap();
         assert_eq!(
             payload,
-            capture::encode_digital(&json["samples"], &json["duration_ns"]).unwrap()
+            capture::encode_digital(&decoded["samples"], &decoded["duration_ns"]).unwrap()
         );
-        let decoded = capture::decode_digital(&payload).unwrap();
         assert_eq!(
             decoded["samples"],
             json!([

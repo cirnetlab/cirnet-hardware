@@ -57,6 +57,10 @@ impl Worker {
         &self.executable
     }
 
+    pub(super) fn digest(&self) -> &str {
+        &self.sha256
+    }
+
     pub(super) fn verify_identity(&self) -> Result<(), SimError> {
         self.verify_file(&open_file(&self.executable)?)
     }

@@ -26,7 +26,7 @@ jobs:
         shell: pwsh
         working-directory: cirnet-hardware
     env:
-      CONTRACTS_REVISION: ${{ inputs.contracts_revision || 'a7748d76c0856e6f6df34f88930da811599c47e3' }}
+      CONTRACTS_REVISION: ${{ inputs.contracts_revision || '1451fea65cad9169084fb3cf4b02c6e700c9d800' }}
       LEGACY_CONTRACTS_REVISION: '602b6b29c73d7d384386f2e3a8248c766bf3f3fd'
       SIMULATOR_REVISION: ${{ inputs.simulator_revision || '526d516d36021da7cf68e753698ffe6854bb5a5c' }}
     steps:

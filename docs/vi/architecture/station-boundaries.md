@@ -42,6 +42,8 @@ quan sát và quyền điều khiển độc lập.
 | Ảo | Mỗi thí nghiệm có phiên độc lập. Backend `cpp` dùng các worker native được giám sát và xác minh SHA-256. Backend cung cấp bốn kênh Logic Analyzer, không có kênh Scope hoặc Generator. `ngspice` báo không khả dụng. |
 | Vật lý | Khi thiếu trình điều khiển, trạm báo `OFFLINE` hoặc không khả dụng, số slot và kênh bằng 0, và `hardware_applied=false`. Bộ điều hợp Serial và USB-SPI mới là chỗ dành cho tích hợp sau này. |
 
+Adapter capture CSEP có thể ghi quan sát kiểu hóa gốc vào vùng lưu tạm NCAP3. Phản hồi NCAP1 hiện hành của Station dùng luồng tạm theo kênh và trộn dữ liệu có giới hạn sau khi worker hoàn tất thành công. Thứ tự gốc được giữ khi quy đổi về nano giây.
+
 Với trạm vật lý đã được nghiệm thu, Start yêu cầu quyền thực thi, kết quả an toàn còn hiệu lực, kế hoạch khả thi khớp đúng trạm và thí nghiệm, cùng bằng chứng phần cứng về bảo vệ và đủ tài nguyên. Gắn điểm cuối với tô pô đã quan sát trước khi định tuyến hạ tầng. Physical Compiler giữ nguyên IC và dây do sinh viên lắp. Chỉ cấp điện có bảo vệ và thu tín hiệu khi có permit phần cứng tương ứng. An toàn, tô pô và tính đúng chức năng là các quyết định riêng. Chỉ riêng việc chưa nhận diện linh kiện hoặc tô pô không khớp chưa đủ để kết luận về an toàn điện.
 
 Dữ liệu NCAP số đi trong `OperationReply.capture_payload`. `result_json` đi kèm chứa siêu dữ liệu. Kiểm thử phần mềm, trình điều khiển thử nghiệm và mô phỏng RTL không chứng nhận bảo vệ điện, ABI phần cứng, thu nhận tín hiệu thật hoặc thời gian đáp ứng.

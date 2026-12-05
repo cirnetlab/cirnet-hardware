@@ -371,3 +371,163 @@ fn csep_analog_candidate_streams_a_real_operating_point() {
     assert_eq!(samples[0].seconds, 0.0);
     assert!((samples[0].volts - 6.0).abs() < 1e-9);
 }
+
+#[test]
+#[ignore = "requires the selected CSEP worker and sibling native library"]
+fn selected_ac_job_finalizes_a_verified_scientific_capture() {
+    use cirnet_contracts_native::capture::scientific::{self, Group};
+
+    let (worker, worker_hash, native, native_hash) = paths();
+    let worker = CsepWorker::new(worker, &worker_hash, native, &native_hash).unwrap();
+    let channels = [
+        Observation {
+            kind: ObservationKind::Voltage,
+            name: "out",
+        },
+        Observation {
+            kind: ObservationKind::BranchCurrent,
+            name: "V1",
+        },
+    ];
+    let job = ChannelJob {
+        run_id: 93,
+        generation: 7,
+        deck: "V1 in 0 0 AC 1\nR1 in out 1000\nC1 out 0 1e-7\n",
+        channels: &channels,
+        source: None,
+        sample_limit: 256,
+        analysis: Analysis::LinearAc {
+            start: 1000.0,
+            stop: 3000.0,
+            points: 129,
+        },
+    };
+    let artifact = worker
+        .capture_channels(
+            job,
+            "ac-capture",
+            Vec::new(),
+            Duration::from_secs(5),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+    assert_eq!(artifact.descriptor.record_counts, [129]);
+    let mut first_point = None;
+    let mut chunks = 0;
+    let header = scientific::inspect(artifact.output.as_slice(), &artifact.descriptor, |block| {
+        chunks += 1;
+        if chunks == 1 {
+            let index = block.count as usize * 8;
+            first_point = Some((
+                f64::from_le_bytes(block.data[..8].try_into().unwrap()),
+                f64::from_le_bytes(block.data[index..index + 8].try_into().unwrap()),
+                f64::from_le_bytes(block.data[index + 8..index + 16].try_into().unwrap()),
+            ));
+        }
+        Ok(())
+    })
+    .unwrap();
+    let Group::Scientific { channels, .. } = &header.groups[0] else {
+        panic!("expected scientific group")
+    };
+    assert_eq!(
+        ["V", "A"],
+        [channels[0].unit.as_str(), channels[1].unit.as_str()]
+    );
+    let (frequency, real, imag) = first_point.unwrap();
+    assert_eq!(frequency, 1000.0);
+    let omega_rc = std::f64::consts::TAU * frequency * 1e-4;
+    assert!((real - 1.0 / (1.0 + omega_rc * omega_rc)).abs() < 1e-10);
+    assert!((imag + omega_rc * real).abs() < 1e-10);
+    assert!(chunks > 1);
+    assert!(matches!(
+        worker.capture_channels(
+            job,
+            "cancelled",
+            Vec::new(),
+            Duration::from_secs(5),
+            &AtomicBool::new(true)
+        ),
+        Err(CsepError::Hardware(SimError::Cancelled))
+    ));
+}
+
+#[test]
+#[ignore = "requires a hash-pinned NHSPICE worker, native library and model package"]
+fn selected_mixed_job_preserves_adaptive_rows_and_merges_native_event_channels() {
+    use cirnet_contracts_native::capture::scientific::{self, Group};
+
+    let worker = worker_with_models();
+    let mut job = model_job(VOLTAGES, 94, 120e-9);
+    job.event_names = &["x1.x1.dy", "x1.x2.dy"];
+    let stop = AtomicBool::new(false);
+    let spool = tempfile::tempdir().unwrap();
+    let mut original_rows = Vec::new();
+    let mut original_events = Vec::new();
+    let completion = worker
+        .run_models(
+            job,
+            Duration::from_secs(5),
+            &stop,
+            |chunk| {
+                original_rows.extend(chunk.iter().map(|row| row.seconds.to_bits()));
+                Ok(())
+            },
+            |chunk| {
+                original_events.extend_from_slice(chunk);
+                Ok(())
+            },
+        )
+        .unwrap();
+    original_events.sort_by(|a, b| {
+        a.seconds
+            .total_cmp(&b.seconds)
+            .then(a.channel.cmp(&b.channel))
+    });
+    let artifact = worker
+        .capture_models(
+            job,
+            "mixed-capture",
+            Vec::new(),
+            spool.path(),
+            Duration::from_secs(5),
+            &stop,
+        )
+        .unwrap();
+    assert_eq!(
+        artifact.descriptor.record_counts,
+        [completion.sample_count, completion.event_count]
+    );
+    let mut exact_rows = Vec::new();
+    let mut exact_events = Vec::new();
+    let header = scientific::inspect(artifact.output.as_slice(), &artifact.descriptor, |block| {
+        if block.group_id == 0 {
+            exact_rows.extend(
+                block.data[..block.count as usize * 8]
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|sample| u64::from_le_bytes(*sample)),
+            );
+        } else {
+            for record in block.data.as_chunks::<12>().0 {
+                exact_events.push(ModelEvent {
+                    seconds: f64::from_le_bytes(record[..8].try_into().unwrap()),
+                    channel: record[8],
+                    state: record[10],
+                    strength: record[11],
+                });
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert!(matches!(&header.groups[1], Group::Digital { signals, .. } if signals.len() == 2));
+    assert_eq!(exact_rows, original_rows);
+    assert_eq!(exact_events, original_events);
+    assert!(
+        exact_events
+            .iter()
+            .any(|event| event.seconds > 0.0 && ((event.seconds * 1e9).fract() > 0.0))
+    );
+}

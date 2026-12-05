@@ -10,6 +10,8 @@
 
 ### Added
 
+- Add provisional NCAP3 capture from real CSEP channels and replace Station's digital event sort with a bounded per-channel merge.
+
 - Resolve authored HC08 and DC supply nets and observe loaded electrical terminals in the opt-in NHSPICE Station. Add typed CSEP voltage and current channels for OP, DC, linear AC and transient jobs.
 
 - Compile canonical CircuitGraph 1.3 assembly connections and explicit board nodes into the existing bounded DC Simulator plan.
