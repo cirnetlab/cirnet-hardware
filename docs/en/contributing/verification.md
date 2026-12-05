@@ -15,17 +15,18 @@ For the RPC suite, use Python 3.14 in an external virtual environment. Install t
 Windows CI compiles the stale-generation test worker with the pinned repository toolchain before starting pytest. To reuse a prebuilt fixture locally, set `CIRNET_RPC_STALE_WORKER` to its absolute path inside the owned artifact session. Without that setting, pytest compiles the checked-in fixture with `rustc` from the repository root.
 
 ```powershell
-$proto = Join-Path $env:CIRNET_CONTRACTS_ROOT 'contracts/hardware/v2'
+$proto = Join-Path $env:CIRNET_CONTRACTS_ROOT 'contracts/hardware/rpc/v2'
 $bindings = Join-Path $env:CIRNET_ARTIFACTS_SESSION 'rpc-bindings'
 New-Item -ItemType Directory -Path $bindings
 & $protoc --proto_path=$proto --python_out=$bindings (Join-Path $proto 'rpc_v2.proto')
 $env:PYTHONPATH = $bindings
 $env:CIRNET_NATIVE_HARDWARE = $hardware
 $env:CIRNET_NATIVE_HARDWARE_SHA256 = $hardwareSha256
+$env:CIRNET_CONTRACTS_ROOT = $legacyContracts
 python -B -m pytest -p no:cacheprovider --basetemp (Join-Path $env:CIRNET_ARTIFACTS_SESSION 'rpc-pytest') tests/rpc
 ```
 
-Use the selected absolute executable and reviewed digest for `$hardware` and `$hardwareSha256`, along with the selected Simulator worker and digest. Set `CIRNET_WINDOWS_PREPARED_PREVIEW=1` when the selected Windows Hardware instance enables a dedicated prepared Preview worker. Set `CIRNET_NATIVE_STOP_DIAGNOSTIC=1` or `CIRNET_NATIVE_RPC_DIAGNOSTIC=1` to measure native busy Stop or capabilities throughput. Keep the new receipts distinct from the [historical diagnostic results](../../../tests/rpc/fixtures/README.md).
+Generate the bindings from the Contracts checkout used to build Hardware. Set `$legacyContracts` to the workflow's pinned legacy Contracts checkout for the CNP runtime catalog. Use the selected absolute executable and reviewed digest for `$hardware` and `$hardwareSha256`, along with the selected Simulator worker and digest. Set `CIRNET_WINDOWS_PREPARED_PREVIEW=1` when the selected Windows Hardware instance enables a dedicated prepared Preview worker. Set `CIRNET_NATIVE_STOP_DIAGNOSTIC=1` or `CIRNET_NATIVE_RPC_DIAGNOSTIC=1` to measure native busy Stop or capabilities throughput. Keep the new receipts distinct from the [historical diagnostic results](../../../tests/rpc/fixtures/README.md).
 
 Record the exact inputs and outcomes. A software regression result does not establish physical capability. Physical execution and ngspice remain UNAVAILABLE. Remote selects a system candidate and records the component artifact hashes.
 

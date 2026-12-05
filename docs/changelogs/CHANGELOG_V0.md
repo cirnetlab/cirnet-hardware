@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- Generate Windows RPC test bindings from the canonical schema in the pinned Contracts checkout.
+
 ### Added
 
 - Resolve authored HC08 and DC supply nets and observe loaded electrical terminals in the opt-in NHSPICE Station. Add typed CSEP voltage and current channels for OP, DC, linear AC and transient jobs.

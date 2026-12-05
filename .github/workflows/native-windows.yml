@@ -144,7 +144,7 @@ jobs:
           $compiler = @($cargo.packages | Where-Object { $_.name -eq 'protoc-bin-vendored-win32' })
           if ($compiler.Count -ne 1) { throw 'Expected one Cargo-locked Windows protoc package.' }
           $protoc = Join-Path (Split-Path $compiler[0].manifest_path -Parent) 'bin/protoc.exe'
-          $proto = Join-Path $env:CIRNET_CONTRACTS_ROOT 'contracts/hardware/v2'
+          $proto = Join-Path $env:CIRNET_CONTRACTS_ROOT 'contracts/hardware/rpc/v2'
           $bindings = Join-Path $session 'rpc-bindings'
           New-Item -Path $bindings -ItemType Directory | Out-Null
           & $protoc "--proto_path=$proto" "--python_out=$bindings" (Join-Path $proto 'rpc_v2.proto')

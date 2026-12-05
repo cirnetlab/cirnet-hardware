@@ -15,17 +15,18 @@ Sau khi thiết lập [môi trường Simulator](../guides/getting-started.md), 
 CI Windows biên dịch worker kiểm thử generation cũ bằng toolchain đã ghim của repo trước khi chạy pytest. Nếu muốn dùng fixture đã biên dịch ở máy local, đặt `CIRNET_RPC_STALE_WORKER` thành đường dẫn tuyệt đối của tệp thực thi trong phiên artifact thuộc quyền sở hữu. Nếu không đặt biến này, pytest dùng `rustc` từ thư mục gốc repo để biên dịch fixture đã lưu trong kho.
 
 ```powershell
-$proto = Join-Path $env:CIRNET_CONTRACTS_ROOT 'contracts/hardware/v2'
+$proto = Join-Path $env:CIRNET_CONTRACTS_ROOT 'contracts/hardware/rpc/v2'
 $bindings = Join-Path $env:CIRNET_ARTIFACTS_SESSION 'rpc-bindings'
 New-Item -ItemType Directory -Path $bindings
 & $protoc --proto_path=$proto --python_out=$bindings (Join-Path $proto 'rpc_v2.proto')
 $env:PYTHONPATH = $bindings
 $env:CIRNET_NATIVE_HARDWARE = $hardware
 $env:CIRNET_NATIVE_HARDWARE_SHA256 = $hardwareSha256
+$env:CIRNET_CONTRACTS_ROOT = $legacyContracts
 python -B -m pytest -p no:cacheprovider --basetemp (Join-Path $env:CIRNET_ARTIFACTS_SESSION 'rpc-pytest') tests/rpc
 ```
 
-Đặt `$hardware` thành đường dẫn tuyệt đối của tệp thực thi đã chọn và `$hardwareSha256` thành mã băm đã rà soát. Chọn cả worker Simulator và mã băm của worker. Đặt `CIRNET_WINDOWS_PREPARED_PREVIEW=1` khi tiến trình Hardware trên Windows dùng worker riêng cho prepared Preview. Đặt `CIRNET_NATIVE_STOP_DIAGNOSTIC=1` hoặc `CIRNET_NATIVE_RPC_DIAGNOSTIC=1` để đo Stop khi worker đang bận hoặc thông lượng truy vấn khả năng. Lưu biên nhận mới tách biệt với [kết quả đo trước đây](../../../tests/rpc/fixtures/README.md).
+Sinh binding từ checkout Contracts đã dùng để build Hardware. Đặt `$legacyContracts` thành checkout Contracts legacy mà workflow đã ghim để nạp danh mục runtime CNP. Đặt `$hardware` thành đường dẫn tuyệt đối của tệp thực thi đã chọn và `$hardwareSha256` thành mã băm đã rà soát. Chọn cả worker Simulator và mã băm của worker. Đặt `CIRNET_WINDOWS_PREPARED_PREVIEW=1` khi tiến trình Hardware trên Windows dùng worker riêng cho prepared Preview. Đặt `CIRNET_NATIVE_STOP_DIAGNOSTIC=1` hoặc `CIRNET_NATIVE_RPC_DIAGNOSTIC=1` để đo Stop khi worker đang bận hoặc thông lượng truy vấn khả năng. Lưu biên nhận mới tách biệt với [kết quả đo trước đây](../../../tests/rpc/fixtures/README.md).
 
 Ghi nhận đầu vào chính xác và kết quả. Hồi quy phần mềm không xác lập năng lực vật lý. Thực thi vật lý và ngspice vẫn ở trạng thái UNAVAILABLE. Remote chọn ứng viên hệ thống và ghi mã băm artifact thành phần.
 
