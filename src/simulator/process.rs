@@ -58,7 +58,11 @@ impl Worker {
     }
 
     pub(super) fn verify_identity(&self) -> Result<(), SimError> {
-        let mut binary = BufReader::new(open_file(&self.executable)?);
+        self.verify_file(&open_file(&self.executable)?)
+    }
+
+    fn verify_file(&self, file: &File) -> Result<(), SimError> {
+        let mut binary = BufReader::new(file);
         let mut hasher = Sha256::new();
         let mut bytes = [0_u8; 16 * 1024];
         loop {
@@ -74,6 +78,29 @@ impl Worker {
             return Err(SimError::BackendIdentityMismatch);
         }
         Ok(())
+    }
+
+    #[cfg(windows)]
+    pub(super) fn lock_verified(&self) -> Result<File, SimError> {
+        use std::{
+            fs::OpenOptions,
+            os::windows::fs::{MetadataExt, OpenOptionsExt},
+        };
+        const SHARE_READ: u32 = 1;
+        const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const REPARSE_POINT: u32 = 0x0400;
+        let file = OpenOptions::new()
+            .read(true)
+            .share_mode(SHARE_READ)
+            .custom_flags(OPEN_REPARSE_POINT)
+            .open(&self.executable)
+            .map_err(|_| SimError::BackendUnavailable)?;
+        let metadata = file.metadata().map_err(|_| SimError::BackendUnavailable)?;
+        if !metadata.is_file() || metadata.file_attributes() & REPARSE_POINT != 0 {
+            return Err(SimError::BackendUnavailable);
+        }
+        self.verify_file(&file)?;
+        Ok(file)
     }
 }
 

@@ -28,6 +28,8 @@ Dùng [kiến trúc Lab-First](https://github.com/cirnetlab/cirnet-rules/blob/ma
 
 ## Hành vi của trạm
 
+Candidate NHSPICE bật tường minh nhận HC08 và nguồn DC theo danh tính `cirnet-standard` r1 đã ghim. Trình biên dịch lấy đường nguồn và đường hồi từ các net trong project. Logic Analyzer suy ra mức HC08 từ điện áp tại chân ra và đường nguồn. Mô hình giáo dục hỗ trợ các tải LED, điện trở và tụ điện đã chọn. Trạm chỉ công bố NCAP1 hợp lệ sau khi worker báo thành công và đã thoát.
+
 Trình biên dịch canonical Phase 03 phân giải liên kết linh kiện native đã
 xác minh và các kết nối cụm lắp ráp tường minh trước khi dùng lại bộ tạo kế
 hoạch DC và digital hiện có. Các tiếp điểm board chỉ thông nhau qua node

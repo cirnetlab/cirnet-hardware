@@ -60,6 +60,7 @@ pub struct TrustedModelPackage(HashMap<Component, TrustedModel>);
 
 /// A model selected using the full component and library identity.
 pub struct TrustedModel {
+    slot: usize,
     native_subcircuit: String,
     hardware_model: Option<String>,
     ports: BTreeMap<String, String>,
@@ -295,7 +296,7 @@ impl TrustedModelPackage {
         let mut bindings = NativeModels::load(&bindings_path, bindings_sha256)?.0;
         let mut models = HashMap::with_capacity(catalog.models.len());
         let mut model_bytes = 0;
-        for entry in catalog.models {
+        for (index, entry) in catalog.models.into_iter().enumerate() {
             if !identifier(&entry.component_id)
                 || !identifier(&entry.revision)
                 || !identifier(&entry.variant)
@@ -344,6 +345,7 @@ impl TrustedModelPackage {
                 );
             }
             let model = TrustedModel {
+                slot: index + 1,
                 native_subcircuit: entry.native_subcircuit,
                 hardware_model: entry.hardware_model,
                 ports: entry.ports,
@@ -366,6 +368,10 @@ impl TrustedModelPackage {
 }
 
 impl TrustedModel {
+    pub(super) fn slot(&self) -> Result<u8, SimError> {
+        u8::try_from(self.slot).map_err(|_| SimError::UnboundModel)
+    }
+
     pub fn native_subcircuit(&self) -> &str {
         &self.native_subcircuit
     }

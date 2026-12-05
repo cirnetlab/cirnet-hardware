@@ -10,13 +10,14 @@ use std::{
     path::PathBuf,
     process::{Child, Command, Stdio},
     sync::{
+        Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
-use wire::{Frame, ModelStream, ModelUpdate, Stream, Update};
+use wire::{ChannelStream, ChannelUpdate, Frame, ModelStream, ModelUpdate, Stream, Update};
 
 const MAX_JOB_TIMEOUT: Duration = Duration::from_secs(10);
 const CANCEL_GRACE: Duration = Duration::from_millis(100);
@@ -25,6 +26,8 @@ const CANCEL_GRACE: Duration = Duration::from_millis(100);
 pub enum Analysis {
     OperatingPoint,
     Transient { step: f64, stop: f64 },
+    DcSweep { start: f64, stop: f64, step: f64 },
+    LinearAc { start: f64, stop: f64, points: u32 },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -48,6 +51,26 @@ pub enum ObservationKind {
 pub struct Observation<'a> {
     pub kind: ObservationKind,
     pub name: &'a str,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ChannelJob<'a> {
+    pub run_id: u64,
+    pub generation: u64,
+    pub deck: &'a str,
+    pub channels: &'a [Observation<'a>],
+    /// Independent voltage/current source for DC sweep. Other analyses omit it.
+    pub source: Option<&'a str>,
+    pub sample_limit: u32,
+    pub analysis: Analysis,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChannelRow {
+    /// Zero for OP, seconds for transient, source units for DC and Hz for AC.
+    pub axis: f64,
+    /// Real and imaginary values in descriptor order, in volts or amperes.
+    pub values: Vec<(f64, f64)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -145,6 +168,7 @@ pub struct CsepWorker {
     native: Worker,
     models: Option<ModelProfile>,
     quarantined: AtomicBool,
+    admission: Mutex<()>,
 }
 
 impl CsepWorker {
@@ -175,6 +199,7 @@ impl CsepWorker {
             native,
             models: None,
             quarantined: AtomicBool::new(false),
+            admission: Mutex::new(()),
         })
     }
 
@@ -207,20 +232,44 @@ impl CsepWorker {
 
     fn confirm_cleanup<T>(&self, result: Result<T, SimError>) -> Result<T, SimError> {
         if matches!(result, Err(SimError::SafeStateFailed)) {
-            self.quarantined.store(true, Ordering::Release);
+            self.quarantine();
         }
         result
+    }
+
+    fn quarantine(&self) {
+        let _admission = self
+            .admission
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        self.quarantined.store(true, Ordering::Release);
+    }
+
+    fn start(
+        &self,
+        profile: Option<&ModelProfile>,
+        deadline: Instant,
+        stop: &AtomicBool,
+    ) -> Result<Connection, SimError> {
+        let _admission = self
+            .admission
+            .lock()
+            .map_err(|_| SimError::SafeStateFailed)?;
+        self.ensure_available()?;
+        check_live(deadline, stop)?;
+        let connection = Connection::start(&self.worker, &self.native, profile, deadline, stop);
+        if matches!(connection, Err(SimError::SafeStateFailed)) {
+            self.quarantined.store(true, Ordering::Release);
+        }
+        connection
     }
 
     pub(super) fn check_model_profile(&self, timeout: Duration) -> Result<(), SimError> {
         self.ensure_available()?;
         let profile = self.models.as_ref().ok_or(SimError::BackendUnavailable)?;
-        self.worker.verify_identity()?;
-        self.native.verify_identity()?;
         let stop = AtomicBool::new(false);
         let deadline = Instant::now() + timeout;
-        let mut connection =
-            self.confirm_cleanup(Connection::start(&self.worker, Some(profile)))?;
+        let mut connection = self.start(Some(profile), deadline, &stop)?;
         let result = (|| {
             connection.send(Frame::hello_for(wire::DIGITAL))?;
             connection
@@ -266,6 +315,48 @@ impl CsepWorker {
         )
     }
 
+    /// Channels and their native axes are provisional until terminal validation and reap.
+    pub fn run_channels(
+        &self,
+        job: ChannelJob<'_>,
+        timeout: Duration,
+        stop: &AtomicBool,
+        mut on_rows: impl FnMut(&[ChannelRow]) -> Result<(), SimError>,
+    ) -> Result<Completion, CsepError> {
+        let (request, expected_rows) = Frame::channel_job(&job)?;
+        let mut mask = wire::ANALOG | wire::CHANNELS;
+        if matches!(
+            job.analysis,
+            Analysis::DcSweep { .. } | Analysis::LinearAc { .. }
+        ) {
+            mask |= wire::SWEEP;
+        }
+        self.run(
+            request,
+            mask,
+            None,
+            timeout,
+            stop,
+            |connection, deadline, stop| {
+                let mut stream = ChannelStream::new(&job, expected_rows);
+                let (count, failure) = loop {
+                    match stream.receive(connection.next_frame(deadline, stop)?)? {
+                        ChannelUpdate::Rows(rows) => on_rows(&rows)?,
+                        ChannelUpdate::Terminal(count, failure) => break (count, failure),
+                    }
+                };
+                connection.input.take();
+                connection.finish(deadline, stop)?;
+                if let Some((status, diagnostic)) = failure {
+                    return Err(CsepError::Native { status, diagnostic });
+                }
+                Ok(Completion {
+                    sample_count: count,
+                })
+            },
+        )
+    }
+
     /// Row and event chunks are provisional until terminal validation and reap.
     pub fn run_models(
         &self,
@@ -280,6 +371,7 @@ impl CsepWorker {
             Analysis::OperatingPoint => wire::ANALOG | wire::NUMERICAL,
             Analysis::Transient { .. } if job.channels.is_empty() => wire::DIGITAL,
             Analysis::Transient { .. } => wire::ANALOG | wire::DIGITAL | wire::MIXED,
+            _ => return Err(SimError::UnsupportedGraphFeature.into()),
         };
         self.run(
             Frame::model_job(&job)?,
@@ -318,11 +410,9 @@ impl CsepWorker {
         self.ensure_available()?;
         let deadline = Instant::now() + timeout.min(MAX_JOB_TIMEOUT);
         check_live(deadline, stop)?;
-        self.worker.verify_identity()?;
-        self.native.verify_identity()?;
         let (run_id, generation) = (request.run_id, request.generation);
         self.ensure_available()?;
-        let mut connection = self.confirm_cleanup(Connection::start(&self.worker, profile))?;
+        let mut connection = self.start(profile, deadline, stop)?;
         let mut job_queued = false;
         let result = (|| {
             connection.send(Frame::hello_for(capabilities))?;
@@ -349,7 +439,7 @@ impl CsepWorker {
                 }
             }
             if matches!(result, Err(CsepError::Hardware(SimError::SafeStateFailed))) {
-                self.quarantined.store(true, Ordering::Release);
+                self.quarantine();
             }
             self.confirm_cleanup(connection.close())?;
         }
@@ -372,10 +462,57 @@ struct Connection {
     output: Option<Receiver<Result<Option<Frame>, SimError>>>,
     writer: Option<JoinHandle<()>>,
     reader: Option<JoinHandle<()>>,
+    #[cfg(windows)]
+    _launch_handles: Vec<std::fs::File>,
+}
+
+#[cfg(windows)]
+fn lock_launch_files(worker: &Worker, native: &Worker) -> Result<Vec<std::fs::File>, SimError> {
+    use std::{
+        fs::OpenOptions,
+        os::windows::fs::{MetadataExt, OpenOptionsExt},
+    };
+    const SHARE_READ: u32 = 1;
+    const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const REPARSE_POINT: u32 = 0x0400;
+    // Deny replacement of each directory before opening the binaries it contains.
+    let ancestors: Vec<_> = worker.executable().ancestors().skip(1).collect();
+    let mut handles = Vec::with_capacity(ancestors.len() + 2);
+    for directory in ancestors.into_iter().rev() {
+        let file = OpenOptions::new()
+            .read(true)
+            .share_mode(SHARE_READ)
+            .custom_flags(BACKUP_SEMANTICS | OPEN_REPARSE_POINT)
+            .open(directory)
+            .map_err(|_| SimError::BackendUnavailable)?;
+        let metadata = file.metadata().map_err(|_| SimError::BackendUnavailable)?;
+        if !metadata.is_dir() || metadata.file_attributes() & REPARSE_POINT != 0 {
+            return Err(SimError::BackendUnavailable);
+        }
+        handles.push(file);
+    }
+    handles.push(worker.lock_verified()?);
+    handles.push(native.lock_verified()?);
+    Ok(handles)
 }
 
 impl Connection {
-    fn start(worker: &Worker, profile: Option<&ModelProfile>) -> Result<Self, SimError> {
+    fn start(
+        worker: &Worker,
+        native: &Worker,
+        profile: Option<&ModelProfile>,
+        deadline: Instant,
+        stop: &AtomicBool,
+    ) -> Result<Self, SimError> {
+        #[cfg(windows)]
+        let launch_handles = lock_launch_files(worker, native)?;
+        #[cfg(not(windows))]
+        {
+            worker.verify_identity()?;
+            native.verify_identity()?;
+        }
+        check_live(deadline, stop)?;
         let mut command = Command::new(worker.executable());
         if let Some(profile) = profile {
             command
@@ -418,6 +555,8 @@ impl Connection {
             output: None,
             writer: None,
             reader: None,
+            #[cfg(windows)]
+            _launch_handles: launch_handles,
         };
         let reaction = connection.start_io();
         if let Err(error) = reaction {

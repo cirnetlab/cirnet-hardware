@@ -1,6 +1,6 @@
 use super::{
-    AnalogJob, Analysis, ModelCompletion, ModelEvent, ModelJob, ModelRow, NativeStatus,
-    ObservationKind, Sample, SimError,
+    AnalogJob, Analysis, ChannelJob, ChannelRow, ModelCompletion, ModelEvent, ModelJob, ModelRow,
+    NativeStatus, Observation, ObservationKind, Sample, SimError,
 };
 use std::io::{self, Read, Write};
 
@@ -8,6 +8,8 @@ pub(super) const ANALOG: u32 = 1;
 pub(super) const DIGITAL: u32 = 2;
 pub(super) const MIXED: u32 = 4;
 pub(super) const NUMERICAL: u32 = 8;
+pub(super) const SWEEP: u32 = 16;
+pub(super) const CHANNELS: u32 = 32;
 const CAPABILITIES: u32 = 0x3f;
 const HEADER_BYTES: usize = 32;
 const MAX_PAYLOAD: usize = 1024 * 1024;
@@ -30,6 +32,7 @@ pub(super) enum Kind {
     Cancel = 4,
     Chunk = 5,
     Terminal = 6,
+    ChannelJob = 8,
     ChannelChunk = 9,
     ModelJob = 10,
     EventChunk = 11,
@@ -108,7 +111,7 @@ impl Frame {
             {
                 (2_u32, step, stop)
             }
-            Analysis::Transient { .. } => return Err(SimError::Unexecutable),
+            _ => return Err(SimError::Unexecutable),
         };
         let mut payload = Vec::with_capacity(32 + job.deck.len() + job.node.len());
         payload.extend((job.deck.len() as u32).to_le_bytes());
@@ -126,6 +129,93 @@ impl Frame {
             sequence: 0,
             payload,
         })
+    }
+
+    pub(super) fn channel_job(job: &ChannelJob<'_>) -> Result<(Self, Option<u32>), SimError> {
+        if job.run_id == 0
+            || job.generation == 0
+            || job.deck.is_empty()
+            || job.deck.len() > MAX_DECK
+            || !job.deck.is_ascii()
+            || job.deck.as_bytes().contains(&0)
+            || !(1..=MAX_SAMPLES).contains(&job.sample_limit)
+            || !(1..=MAX_CHANNELS).contains(&job.channels.len())
+        {
+            return Err(SimError::Unexecutable);
+        }
+        let source = job.source.unwrap_or_default();
+        let valid_sweep = |start: f64, stop: f64| {
+            start.is_finite()
+                && stop.is_finite()
+                && start < stop
+                && start.abs() <= 1e15
+                && stop.abs() <= 1e15
+        };
+        let (analysis, step, start, stop, ac_points, expected) = match job.analysis {
+            Analysis::OperatingPoint if source.is_empty() => (1_u32, 0.0, 0.0, 0.0, 0, Some(1)),
+            Analysis::Transient { step, stop }
+                if source.is_empty()
+                    && step.is_finite()
+                    && stop.is_finite()
+                    && step > 0.0
+                    && stop >= step =>
+            {
+                (2, step, 0.0, stop, 0, None)
+            }
+            Analysis::DcSweep { start, stop, step }
+                if valid_sweep(start, stop)
+                    && step.is_finite()
+                    && step > 0.0
+                    && start + step > start
+                    && (2..=63).contains(&source.len())
+                    && source.starts_with(['V', 'v', 'I', 'i'])
+                    && identifier(source) =>
+            {
+                let intervals = (stop - start) / step;
+                if intervals >= f64::from(MAX_SAMPLES) {
+                    return Err(SimError::CaptureLimit);
+                }
+                let whole = intervals.round();
+                if whole < 1.0 || (whole - intervals).abs() > 1e-9 {
+                    return Err(SimError::Unexecutable);
+                }
+                (3, step, start, stop, 0, Some(whole as u32 + 1))
+            }
+            Analysis::LinearAc {
+                start,
+                stop,
+                points,
+            } if valid_sweep(start, stop) && start > 0.0 && source.is_empty() && points >= 2 => {
+                (4, 0.0, start, stop, points, Some(points))
+            }
+            _ => return Err(SimError::Unexecutable),
+        };
+        if expected.is_some_and(|count| count > job.sample_limit) {
+            return Err(SimError::CaptureLimit);
+        }
+        let mut payload = Vec::with_capacity(48 + job.deck.len() + source.len());
+        payload.extend((job.deck.len() as u32).to_le_bytes());
+        payload.extend((job.channels.len() as u32).to_le_bytes());
+        payload.extend(job.sample_limit.to_le_bytes());
+        payload.extend(analysis.to_le_bytes());
+        payload.extend(step.to_le_bytes());
+        payload.extend(stop.to_le_bytes());
+        payload.extend(start.to_le_bytes());
+        payload.extend((source.len() as u32).to_le_bytes());
+        payload.extend(ac_points.to_le_bytes());
+        payload.extend(job.deck.as_bytes());
+        payload.extend(source.as_bytes());
+        observations(&mut payload, job.channels)?;
+        Ok((
+            Self {
+                kind: Kind::ChannelJob,
+                run_id: job.run_id,
+                generation: job.generation,
+                sequence: 0,
+                payload,
+            },
+            expected,
+        ))
     }
 
     pub(super) fn model_job(job: &ModelJob<'_>) -> Result<Self, SimError> {
@@ -182,20 +272,7 @@ impl Frame {
         payload.extend(step.to_le_bytes());
         payload.extend(stop.to_le_bytes());
         payload.extend(job.deck.as_bytes());
-        for channel in job.channels {
-            let name = channel.name;
-            if !(1..=63).contains(&name.len())
-                || !name
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-                || matches!(channel.kind, ObservationKind::BranchCurrent)
-                    && (name.len() < 2 || !name.starts_with(['V', 'v', 'L', 'l']))
-            {
-                return Err(SimError::Unexecutable);
-            }
-            payload.extend([channel.kind as u8, name.len() as u8]);
-            payload.extend(name.as_bytes());
-        }
+        observations(&mut payload, job.channels)?;
         for (index, name) in job.event_names.iter().enumerate() {
             if !(1..=127).contains(&name.len())
                 || !name
@@ -282,6 +359,7 @@ impl Frame {
             4 => Kind::Cancel,
             5 => Kind::Chunk,
             6 => Kind::Terminal,
+            8 => Kind::ChannelJob,
             9 => Kind::ChannelChunk,
             10 => Kind::ModelJob,
             11 => Kind::EventChunk,
@@ -303,6 +381,154 @@ impl Frame {
             payload,
         }))
     }
+}
+
+fn identifier(name: &str) -> bool {
+    name.bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+fn observations(payload: &mut Vec<u8>, channels: &[Observation<'_>]) -> Result<(), SimError> {
+    for (index, channel) in channels.iter().enumerate() {
+        let name = channel.name;
+        if !(1..=63).contains(&name.len())
+            || !identifier(name)
+            || matches!(channel.kind, ObservationKind::BranchCurrent)
+                && (name.len() < 2 || !name.starts_with(['V', 'v', 'L', 'l']))
+            || channels[..index].iter().any(|other| {
+                other.kind as u8 == channel.kind as u8 && name.eq_ignore_ascii_case(other.name)
+            })
+        {
+            return Err(SimError::Unexecutable);
+        }
+        payload.extend([channel.kind as u8, name.len() as u8]);
+        payload.extend(name.as_bytes());
+    }
+    Ok(())
+}
+
+pub(super) enum ChannelUpdate {
+    Rows(Vec<ChannelRow>),
+    Terminal(u32, Option<(NativeStatus, String)>),
+}
+
+pub(super) struct ChannelStream<'a> {
+    job: &'a ChannelJob<'a>,
+    expected: Option<u32>,
+    count: u32,
+    next: u32,
+    latest: Option<f64>,
+}
+
+impl<'a> ChannelStream<'a> {
+    pub(super) fn new(job: &'a ChannelJob<'a>, expected: Option<u32>) -> Self {
+        Self {
+            job,
+            expected,
+            count: 0,
+            next: 0,
+            latest: None,
+        }
+    }
+
+    pub(super) fn receive(&mut self, frame: Frame) -> Result<ChannelUpdate, SimError> {
+        if frame.run_id != self.job.run_id
+            || frame.generation != self.job.generation
+            || frame.sequence != self.next
+        {
+            return Err(SimError::ProtocolMismatch);
+        }
+        match frame.kind {
+            Kind::ChannelChunk => self.rows(&frame.payload),
+            Kind::Terminal => self.terminal(&frame.payload),
+            _ => Err(SimError::ProtocolMismatch),
+        }
+    }
+
+    fn rows(&mut self, payload: &[u8]) -> Result<ChannelUpdate, SimError> {
+        let ceiling = self.expected.unwrap_or(self.job.sample_limit);
+        let width = 8 + 16 * self.job.channels.len();
+        let (count, records) = chunk_records(payload, width, ceiling - self.count)?;
+        let mut rows = Vec::with_capacity(count as usize);
+        for record in records.chunks_exact(width) {
+            let axis = f64::from_le_bytes(record[..8].try_into().unwrap());
+            let valid_axis = match self.job.analysis {
+                Analysis::OperatingPoint => axis == 0.0,
+                Analysis::Transient { stop, .. } => {
+                    axis >= 0.0 && axis <= stop + time_tolerance(stop)
+                }
+                Analysis::DcSweep { start, stop, .. } | Analysis::LinearAc { start, stop, .. } => {
+                    let tolerance = time_tolerance(start.abs().max(stop.abs()));
+                    axis >= start - tolerance
+                        && axis <= stop + tolerance
+                        && match self.latest {
+                            Some(previous) => axis > previous,
+                            None => (axis - start).abs() <= tolerance,
+                        }
+                }
+            };
+            if !axis.is_finite()
+                || !valid_axis
+                || self.latest.is_some_and(|previous| axis < previous)
+            {
+                return Err(SimError::ProtocolMismatch);
+            }
+            let values = channel_values(
+                &record[8..],
+                matches!(self.job.analysis, Analysis::LinearAc { .. }),
+            )?;
+            rows.push(ChannelRow { axis, values });
+            self.latest = Some(axis);
+        }
+        self.count += count;
+        self.next += 1;
+        Ok(ChannelUpdate::Rows(rows))
+    }
+
+    fn terminal(&self, payload: &[u8]) -> Result<ChannelUpdate, SimError> {
+        if !(8..=8 + MAX_DIAGNOSTIC).contains(&payload.len()) {
+            return Err(SimError::ProtocolMismatch);
+        }
+        let status = i32::from_le_bytes(payload[..4].try_into().unwrap());
+        let count = u32::from_le_bytes(payload[4..8].try_into().unwrap());
+        let failure = terminal_failure(status, &payload[8..])?;
+        if count != self.count {
+            return Err(SimError::ProtocolMismatch);
+        }
+        if failure.is_none() {
+            let stop = match self.job.analysis {
+                Analysis::OperatingPoint => 0.0,
+                Analysis::Transient { stop, .. }
+                | Analysis::DcSweep { stop, .. }
+                | Analysis::LinearAc { stop, .. } => stop,
+            };
+            if count == 0
+                || self.expected.is_some_and(|expected| expected != count)
+                || self
+                    .latest
+                    .is_none_or(|last| (last - stop).abs() > time_tolerance(stop.abs()))
+            {
+                return Err(SimError::ProtocolMismatch);
+            }
+        }
+        Ok(ChannelUpdate::Terminal(count, failure))
+    }
+}
+
+fn channel_values(records: &[u8], complex: bool) -> Result<Vec<(f64, f64)>, SimError> {
+    records
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .map(|value| {
+            let real = f64::from_le_bytes(value[..8].try_into().unwrap());
+            let imag = f64::from_le_bytes(value[8..].try_into().unwrap());
+            if !real.is_finite() || !imag.is_finite() || (!complex && imag != 0.0) {
+                return Err(SimError::ProtocolMismatch);
+            }
+            Ok((real, imag))
+        })
+        .collect()
 }
 
 pub(super) struct Stream<'a> {
@@ -486,6 +712,7 @@ impl<'a> ModelStream<'a> {
             && match self.job.analysis {
                 Analysis::OperatingPoint => seconds == 0.0,
                 Analysis::Transient { stop, .. } => seconds <= stop + time_tolerance(stop),
+                _ => false,
             }
     }
 
@@ -500,19 +727,7 @@ impl<'a> ModelStream<'a> {
             if !self.valid_time(seconds) || latest_row.is_some_and(|previous| previous >= seconds) {
                 return Err(SimError::ProtocolMismatch);
             }
-            let values = record[8..]
-                .as_chunks::<16>()
-                .0
-                .iter()
-                .map(|value| {
-                    let real = f64::from_le_bytes(value[..8].try_into().unwrap());
-                    let imaginary = f64::from_le_bytes(value[8..].try_into().unwrap());
-                    if !real.is_finite() || imaginary != 0.0 {
-                        return Err(SimError::ProtocolMismatch);
-                    }
-                    Ok((real, imaginary))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
+            let values = channel_values(&record[8..], false)?;
             rows.push(ModelRow { seconds, values });
             latest_row = Some(seconds);
         }
@@ -569,6 +784,7 @@ impl<'a> ModelStream<'a> {
                     Analysis::Transient { stop, .. } => self
                         .latest_row
                         .is_some_and(|axis| (axis - stop).abs() <= time_tolerance(stop)),
+                    _ => false,
                 };
             if !complete_rows || self.latest_events[..self.job.event_names.len()].contains(&None) {
                 return Err(SimError::ProtocolMismatch);

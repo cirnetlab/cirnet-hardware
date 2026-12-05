@@ -28,6 +28,8 @@ Use the [Lab-First Architecture](https://github.com/cirnetlab/cirnet-rules/blob/
 
 ## Station behavior
 
+The opt-in NHSPICE candidate accepts the pinned `cirnet-standard` r1 HC08 and DC supply identities. It resolves the source and its return from the authored nets. The logic analyzer derives HC08 levels from the output terminal voltage and supply rail. The educational model can include the selected LED, resistor and capacitor loads. Station publishes canonical NCAP1 after the worker reports success and exits.
+
 The Phase 03 canonical compiler resolves trusted native component bindings
 and explicit assembly bonds before reusing the existing bounded DC and
 digital plan builder. Board contacts meet only at declared nodes. A

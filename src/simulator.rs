@@ -96,10 +96,6 @@ pub struct CompiledPlan {
 }
 
 impl CompiledPlan {
-    pub(crate) fn uses_csep(&self) -> bool {
-        matches!(&self.plan, BackendPlan::Csep(_))
-    }
-
     pub fn has_endpoint(&self, name: &str) -> bool {
         match &self.plan {
             BackendPlan::Legacy(plan) => plan.ids.contains_key(name),
@@ -112,6 +108,20 @@ impl CompiledPlan {
 enum BackendPlan {
     Legacy(Arc<Plan>),
     Csep(Arc<csep_plan::Plan>),
+}
+
+pub(crate) enum Execution {
+    Json(Value),
+    Capture(csep_station::DigitalCapture),
+}
+
+impl Execution {
+    fn into_json(self) -> Result<Value, SimError> {
+        match self {
+            Self::Json(value) => Ok(value),
+            Self::Capture(capture) => capture.into_json(),
+        }
+    }
 }
 
 enum Backend {
@@ -222,6 +232,19 @@ impl Simulator {
         inputs: &Value,
         cancel: &AtomicBool,
     ) -> Result<Value, SimError> {
+        self.execute_station(plan, config, vectors, clock, inputs, cancel)?
+            .into_json()
+    }
+
+    pub(crate) fn execute_station(
+        &self,
+        plan: &CompiledPlan,
+        config: &Value,
+        vectors: &Value,
+        clock: &Value,
+        inputs: &Value,
+        cancel: &AtomicBool,
+    ) -> Result<Execution, SimError> {
         self.execute_for(
             plan,
             Inputs {
@@ -240,7 +263,7 @@ impl Simulator {
         compiled: &CompiledPlan,
         input: Inputs<'_>,
         cancel: &AtomicBool,
-    ) -> Result<Value, SimError> {
+    ) -> Result<Execution, SimError> {
         if compiled.owner != self.identity {
             return Err(SimError::BackendIdentityMismatch);
         }
@@ -307,7 +330,7 @@ impl Simulator {
             if result == Err(SimError::ProtocolMismatch) {
                 lane.discard()?;
             }
-            result
+            result.map(Execution::Json)
         })
     }
 
@@ -346,7 +369,9 @@ impl Simulator {
             levels: &Value::Null,
             preview: true,
         };
-        let capture = self.execute_for(&plan, input, &AtomicBool::new(false))?;
+        let capture = self
+            .execute_for(&plan, input, &AtomicBool::new(false))?
+            .into_json()?;
         let mut diagnostics = capture["diagnostics"]
             .as_array()
             .cloned()

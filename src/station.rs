@@ -1,6 +1,6 @@
 use crate::{
     pb::{self, ErrorCode as Code},
-    simulator::{CompiledPlan, SimError, Simulator},
+    simulator::{CompiledPlan, Execution, SimError, Simulator},
 };
 use cirnet_contracts_native::{capture, validation::Registry};
 use serde_json::{Map, Value, json};
@@ -539,7 +539,7 @@ impl StationHub {
         spawn_blocking(move || {
             let completion = Completion::new(&job);
             let result = simulator
-                .execute(
+                .execute_station(
                     &compiled,
                     &capture,
                     &vectors,
@@ -548,14 +548,26 @@ impl StationHub {
                     &job.cancel,
                 )
                 .map_err(WorkFailure::Simulation)
-                .and_then(|mut capture| {
-                    restore_aliases(&aliases, &mut capture).map_err(WorkFailure::Capture)?;
-                    if compiled.uses_csep() {
-                        return encode_capture(State::Capturing, &capture)
-                            .map(CompleteCapture::Encoded)
-                            .map_err(WorkFailure::Capture);
+                .and_then(|capture| match capture {
+                    Execution::Json(mut value) => {
+                        restore_aliases(&aliases, &mut value).map_err(WorkFailure::Capture)?;
+                        Ok(CompleteCapture::Legacy(value))
                     }
-                    Ok(CompleteCapture::Legacy(capture))
+                    Execution::Capture(capture) => {
+                        let (payload, count) =
+                            capture.encode(&aliases).map_err(WorkFailure::Simulation)?;
+                        let mut outcome = Outcome::new(
+                            true,
+                            Code::Ok,
+                            State::Capturing.wire(),
+                            json!({
+                                "available": true, "state":"COMPLETE",
+                                "duration_ns":capture.duration_ns, "sample_count":count,
+                            }),
+                        );
+                        outcome.capture_payload = payload;
+                        Ok(CompleteCapture::Encoded(outcome))
+                    }
                 });
             let cleanup = if matches!(
                 result,

@@ -124,12 +124,21 @@ async fn virtual_station_runs_hc08_and_returns_public_ncap() {
         preview["pin_values"],
         json!({"u1.3": 1, "u1.6": 0, "u1.8": 0, "u1.11": 0})
     );
+    let samples = station_capture(&hub, target, graph, "u1.3").await;
+    assert_eq!(
+        samples,
+        json!([{"signal":"gate-output","time_ns":0,"value":1}])
+    );
+    hub.shutdown().await.unwrap();
+}
+
+async fn station_capture(hub: &StationHub, target: pb::Target, graph: Value, probe: &str) -> Value {
     let capture_config = json!({"signals": ["gate-output"], "duration_ns": DURATION_NS});
     let plan = json!({
         "schema_version": "1.0",
         "station_id": STATION,
         "experiment_id": target.experiment_id,
-        "endpoint_bindings": [{"endpoint_id": "gate-output", "node_id": "u1.3", "role": "LOGIC_ANALYZER"}],
+        "endpoint_bindings": [{"endpoint_id": "gate-output", "node_id": probe, "role": "LOGIC_ANALYZER"}],
         "routing_allocations": [],
         "instrument_allocations": [{"endpoint_id": "gate-output", "instrument": "LOGIC_ANALYZER", "channel": 1}],
         "power_policy": {"profile_id": "virtual-1.0", "guarded": true},
@@ -141,13 +150,13 @@ async fn virtual_station_runs_hc08_and_returns_public_ncap() {
     });
     let decision = json!({"schema_version": "1.0", "decision": "RUN_NORMAL", "reasons": []});
 
-    accept(&hub, &target, Operation::EnterSafeState).await;
-    let configured = accept(&hub, &target, Operation::ConfigureCircuit(Ok(graph))).await;
+    accept(hub, &target, Operation::EnterSafeState).await;
+    let configured = accept(hub, &target, Operation::ConfigureCircuit(Ok(graph))).await;
     assert_eq!(configured.state, "READY");
-    accept(&hub, &target, Operation::Prepare { plan, decision }).await;
-    accept(&hub, &target, Operation::ApplyRouting).await;
-    accept(&hub, &target, Operation::GuardedPowerUp).await;
-    let armed = accept(&hub, &target, Operation::ArmCapture(capture_config)).await;
+    accept(hub, &target, Operation::Prepare { plan, decision }).await;
+    accept(hub, &target, Operation::ApplyRouting).await;
+    accept(hub, &target, Operation::GuardedPowerUp).await;
+    let armed = accept(hub, &target, Operation::ArmCapture(capture_config)).await;
     assert_eq!(armed.state, "ARMED");
 
     let pending = hub
@@ -157,22 +166,19 @@ async fn virtual_station_runs_hc08_and_returns_public_ncap() {
     assert_eq!(pending.result["available"], false);
     assert!(pending.capture_payload.is_empty());
 
-    accept(&hub, &target, Operation::Start).await;
-    let ready = accept(&hub, &target, Operation::ReadCapture).await;
+    accept(hub, &target, Operation::Start).await;
+    let ready = accept(hub, &target, Operation::ReadCapture).await;
     assert_eq!(ready.result["available"], true);
     assert_eq!(ready.result["duration_ns"], DURATION_NS);
     assert!(!ready.capture_payload.is_empty());
     let ncap = capture::decode_digital(&ready.capture_payload).unwrap();
-    let samples = ncap["samples"].as_array().unwrap();
     assert_eq!(ncap["duration_ns"], DURATION_NS);
-    assert_eq!(ready.result["sample_count"], samples.len());
     assert_eq!(
-        samples,
-        &[json!({"signal": "gate-output", "time_ns": 0, "value": 1})]
+        ready.result["sample_count"],
+        ncap["samples"].as_array().unwrap().len()
     );
-
-    accept(&hub, &target, Operation::Stop).await;
-    hub.shutdown().await.unwrap();
+    accept(hub, &target, Operation::Stop).await;
+    ncap["samples"].clone()
 }
 
 #[tokio::test]
@@ -196,5 +202,42 @@ async fn virtual_station_rejects_a_model_outside_the_trusted_catalog() {
     let capture = hub.execute(target, Operation::ReadCapture).await.unwrap();
     assert_eq!(capture.result["available"], false);
     assert!(capture.capture_payload.is_empty());
+    hub.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires authored project projections and the selected NHSPICE package"]
+async fn authored_hc08_preview_and_capture_measure_loaded_electrical_output() {
+    let (simulator, hub) = selected_hub();
+    let fixtures = selected_path("CIRNET_NHSPICE_AUTHORED_PROJECTS");
+    for (variant, expected) in [
+        ("powered", json!(1)),
+        ("loaded", json!("X")),
+        ("unpowered", json!("X")),
+    ] {
+        let graph: Value = serde_json::from_slice(
+            &std::fs::read(fixtures.join(variant).join("graph.json")).unwrap(),
+        )
+        .unwrap();
+        let id = graph["instances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["component"]["component_id"] == "TI-SN74HC08N")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap();
+        let probe = format!("{id}.3");
+        let preview = simulator
+            .preview(&graph)
+            .unwrap_or_else(|error| panic!("{variant}: {error:?}"));
+        assert_eq!(preview["pin_values"][&probe], expected, "{variant}");
+        let samples = station_capture(&hub, target(variant), graph, &probe).await;
+        assert_eq!(
+            samples,
+            json!([{"signal":"gate-output","time_ns":0,"value":expected}]),
+            "{variant}"
+        );
+    }
     hub.shutdown().await.unwrap();
 }

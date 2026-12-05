@@ -1,7 +1,7 @@
 use cirnet_hardware_native::simulator::{
     SimError,
     csep::{
-        AnalogJob, Analysis, CsepError, CsepWorker, ModelEvent, ModelJob, ModelProfile,
+        AnalogJob, Analysis, ChannelJob, CsepError, CsepWorker, ModelEvent, ModelJob, ModelProfile,
         Observation, ObservationKind, Placement,
     },
 };
@@ -36,6 +36,85 @@ const VOLTAGES: &[Observation<'_>] = &[
 ];
 const CATALOG_PIN: &str = "88104d725c99feaa97377c2b088fc6ba71347ed9557e484ecb6202a030c19e6a";
 const BINDINGS_PIN: &str = "5e0a62f2216612dd14c967c38a8674ca91814d6074f52422cd971ae10b818405";
+
+#[test]
+#[ignore = "requires the selected CSEP worker and sibling native library"]
+fn selected_channel_job_preserves_dc_axis_and_complex_ac_values() {
+    let (worker, worker_hash, native, native_hash) = paths();
+    let worker = CsepWorker::new(worker, &worker_hash, native, &native_hash).unwrap();
+    let channels = [
+        Observation {
+            kind: ObservationKind::Voltage,
+            name: "out",
+        },
+        Observation {
+            kind: ObservationKind::BranchCurrent,
+            name: "V1",
+        },
+    ];
+    let mut rows = Vec::new();
+    let mut run = |analysis, deck, source| {
+        rows.clear();
+        let completion = worker
+            .run_channels(
+                ChannelJob {
+                    run_id: 88,
+                    generation: 3,
+                    deck,
+                    channels: &channels,
+                    source,
+                    sample_limit: 50,
+                    analysis,
+                },
+                Duration::from_secs(5),
+                &AtomicBool::new(false),
+                |chunk| {
+                    rows.extend_from_slice(chunk);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(completion.sample_count as usize, rows.len());
+        rows.clone()
+    };
+    let dc = run(
+        Analysis::DcSweep {
+            start: -3.0,
+            stop: 3.0,
+            step: 3.0,
+        },
+        DECK,
+        Some("V1"),
+    );
+    assert_eq!(dc.len(), 3);
+    for (row, axis) in dc.iter().zip([-3.0_f64, 0.0, 3.0]) {
+        assert_eq!(row.axis, axis);
+        assert_eq!(row.values[0].1, 0.0);
+        assert_eq!(row.values[1].1, 0.0);
+        assert!((row.values[0].0 - (axis * 2.0 / 3.0)).abs() < 1e-10);
+        assert!((row.values[1].0 + axis / 3000.0).abs() < 1e-12);
+    }
+    let ac = run(
+        Analysis::LinearAc {
+            start: 1000.0,
+            stop: 3000.0,
+            points: 3,
+        },
+        "V1 in 0 0 AC 1\nR1 in out 1000\nC1 out 0 1e-7\n",
+        None,
+    );
+    assert_eq!(ac.len(), 3);
+    for (row, axis) in ac.iter().zip([1000.0_f64, 2000.0, 3000.0]) {
+        assert_eq!(row.axis, axis);
+        let omega_rc = std::f64::consts::TAU * axis * 1e-4;
+        let real = 1.0 / (1.0 + omega_rc * omega_rc);
+        let imag = -omega_rc * real;
+        assert!((row.values[0].0 - real).abs() < 1e-10);
+        assert!((row.values[0].1 - imag).abs() < 1e-10);
+        assert!((row.values[1].0 + (1.0 - real) / 1000.0).abs() < 1e-12);
+        assert!((row.values[1].1 - imag / 1000.0).abs() < 1e-12);
+    }
+}
 
 fn paths() -> (PathBuf, String, PathBuf, String) {
     (
@@ -172,12 +251,39 @@ fn stop_after_provisional_model_events_fences_the_capture() {
     let worker = worker_with_models();
     let stop = AtomicBool::new(false);
     let mut provisional_events = 0;
+    #[cfg(windows)]
+    let (worker_path, _, native_path, _) = paths();
     let result = worker.run_models(
         model_job(VOLTAGES, 53, 10e-6),
         Duration::from_secs(5),
         &stop,
         |_| Ok(()),
         |events| {
+            #[cfg(windows)]
+            {
+                use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt};
+                for path in [&worker_path, &native_path] {
+                    assert_eq!(
+                        OpenOptions::new()
+                            .write(true)
+                            .open(path)
+                            .unwrap_err()
+                            .raw_os_error(),
+                        Some(32)
+                    );
+                }
+                const DELETE_ACCESS: u32 = 0x0001_0000;
+                const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+                assert_eq!(
+                    OpenOptions::new()
+                        .access_mode(DELETE_ACCESS)
+                        .custom_flags(BACKUP_SEMANTICS)
+                        .open(worker_path.parent().unwrap())
+                        .unwrap_err()
+                        .raw_os_error(),
+                    Some(32)
+                );
+            }
             provisional_events += events.len();
             stop.store(true, Ordering::Release);
             Ok(())

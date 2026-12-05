@@ -1,6 +1,6 @@
-use super::{SimError, TrustedModelPackage};
+use super::{SimError, TrustedModelPackage, native_models::TrustedModel};
 use cirnet_contracts_native::{
-    circuit_graph::{CircuitGraphV13, Provenance},
+    circuit_graph::{CircuitGraphV13, ComponentIdentity, Instance, LibraryRevision, Provenance},
     wire_json,
 };
 use serde_json::Value;
@@ -9,7 +9,7 @@ use std::{collections::BTreeMap, fmt::Write};
 const PACKAGE_ID: &str = "nhspice-educational";
 const CATALOG_SHA256: &str = "88104d725c99feaa97377c2b088fc6ba71347ed9557e484ecb6202a030c19e6a";
 const MAX_PACKAGES: usize = 16;
-const HC08_SLOT: u8 = 1;
+const STANDARD_SHA256: &str = "08a5b3d77ad59fb80e7a26b2f185ea593529b43a3e83be52823a23edfbf99b0f";
 const PIN_NAMES: [&str; 14] = [
     "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14",
 ];
@@ -19,6 +19,7 @@ pub(super) struct Plan {
     pub(super) deck: String,
     pub(super) placements: Vec<(u8, Vec<u16>)>,
     pub(super) events: BTreeMap<String, String>,
+    pub(super) electrical: BTreeMap<String, [u16; 2]>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -27,6 +28,7 @@ enum PinKind {
     Output,
     Ground,
     Supply,
+    Passive,
 }
 
 impl PinKind {
@@ -45,6 +47,7 @@ impl PinKind {
             Self::Output => ("output", "digital"),
             Self::Ground => ("inout", "ground"),
             Self::Supply => ("inout", "power"),
+            Self::Passive => ("inout", "analog"),
         }
     }
 }
@@ -60,6 +63,8 @@ struct Node {
     output: bool,
     rail: Option<PinKind>,
     rail_set: bool,
+    source: bool,
+    passive: bool,
     level: Option<bool>,
 }
 
@@ -67,6 +72,7 @@ impl Node {
     fn add(&mut self, kind: PinKind) -> Result<(), SimError> {
         match kind {
             PinKind::Input => self.input = true,
+            PinKind::Passive => self.passive = true,
             PinKind::Output if !self.output => self.output = true,
             PinKind::Ground | PinKind::Supply if self.rail.is_none_or(|rail| rail == kind) => {
                 self.rail = Some(kind);
@@ -90,10 +96,19 @@ impl Node {
         Ok(())
     }
 
+    fn domain(&self, domain: &str) -> bool {
+        match self.rail {
+            Some(PinKind::Ground) => domain == "ground",
+            Some(PinKind::Supply) => domain == "power",
+            _ if self.passive => matches!(domain, "mixed" | "analog"),
+            _ => domain == "digital",
+        }
+    }
+
     fn check(&self) -> Result<(), SimError> {
         if (self.rail.is_some() && !self.rail_set)
-            || self.output && (self.level.is_some() || self.rail.is_some())
-            || self.input && self.level.is_none() && !self.output
+            || self.output && (self.level.is_some() || self.rail.is_some() || self.source)
+            || self.input && self.level.is_none() && !self.output && !self.source && !self.passive
         {
             return Err(SimError::UnsupportedGraphFeature);
         }
@@ -124,6 +139,122 @@ fn presentation_properties(encoded: &str) -> bool {
             .is_some_and(serde_json::Map::is_empty)
 }
 
+enum Device<'a> {
+    Hc08(&'a TrustedModel, bool),
+    Passive(&'a TrustedModel, &'static [&'static str]),
+    Supply(f64),
+}
+
+impl Device<'_> {
+    fn pin(&self, name: &str) -> Option<PinKind> {
+        match self {
+            Self::Hc08(_, _) if PIN_NAMES.contains(&name) => Some(PinKind::from_pin(name)),
+            Self::Passive(_, pins) if pins.contains(&name) => Some(PinKind::Passive),
+            Self::Supply(_) => match name {
+                "PLUS" => Some(PinKind::Supply),
+                "MINUS" => Some(PinKind::Ground),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn pins(&self) -> &'static [&'static str] {
+        match self {
+            Self::Hc08(_, _) => &PIN_NAMES,
+            Self::Passive(_, pins) => pins,
+            Self::Supply(_) => &["PLUS", "MINUS"],
+        }
+    }
+}
+
+fn educational<'a>(
+    models: &'a TrustedModelPackage,
+    component: &str,
+) -> Result<&'a TrustedModel, SimError> {
+    models.resolve(&ComponentIdentity {
+        type_id: None,
+        library: Some(LibraryRevision {
+            id: PACKAGE_ID.into(),
+            version: "1.0.0".into(),
+            sha256: CATALOG_SHA256.into(),
+        }),
+        component_id: Some(component.into()),
+        revision: Some("1".into()),
+        variant: Some("educational".into()),
+    })
+}
+
+fn bind<'a>(instance: &Instance, models: &'a TrustedModelPackage) -> Result<Device<'a>, SimError> {
+    let identity = &instance.component;
+    let library = identity.library.as_ref().ok_or(SimError::UnboundModel)?;
+    let component = identity
+        .component_id
+        .as_deref()
+        .ok_or(SimError::UnboundModel)?;
+    let revision = identity.revision.as_deref().ok_or(SimError::UnboundModel)?;
+    let variant = identity.variant.as_deref().ok_or(SimError::UnboundModel)?;
+    let standard = library.id == "cirnet-standard"
+        && library.version == "r1"
+        && library.sha256 == STANDARD_SHA256;
+    let parameters = instance.parameters.as_deref().unwrap_or_default();
+
+    if standard && variant == "standard" && (component, revision) == ("CIRNET-DC-SUPPLY", "r1") {
+        let volts = match parameters {
+            [] => 5.0,
+            [parameter]
+                if parameter.id == "voltage"
+                    && parameter.unit == "volt"
+                    && parameter.tolerance_ppm.unwrap_or_default() == 0 =>
+            {
+                parameter
+                    .value
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|value| (0.0..=15.0).contains(value))
+                    .ok_or(SimError::UnsupportedGraphFeature)?
+            }
+            _ => return Err(SimError::UnsupportedGraphFeature),
+        };
+        return Ok(Device::Supply(volts));
+    }
+    if !parameters.is_empty() {
+        return Err(SimError::UnsupportedGraphFeature);
+    }
+    if standard && variant == "standard" {
+        return match (component, revision) {
+            ("TI-SN74HC08N", "r3") => Ok(Device::Hc08(educational(models, "hc08")?, true)),
+            ("GENERIC-LED-5MM", "r3") => {
+                Ok(Device::Passive(educational(models, "led")?, &["A", "K"]))
+            }
+            ("GENERIC-RESISTOR-AXIAL", "r7") => Ok(Device::Passive(
+                educational(models, "resistor")?,
+                &["A", "B"],
+            )),
+            ("GENERIC-CAPACITOR-CERAMIC", "r3") => Ok(Device::Passive(
+                educational(models, "capacitor")?,
+                &["A", "B"],
+            )),
+            _ => Err(SimError::UnboundModel),
+        };
+    }
+    if library.id != PACKAGE_ID
+        || library.version != "1.0.0"
+        || library.sha256 != CATALOG_SHA256
+        || revision != "1"
+        || variant != "educational"
+    {
+        return Err(SimError::UnboundModel);
+    }
+    let model = models.resolve(identity)?;
+    match component {
+        "hc08" => Ok(Device::Hc08(model, false)),
+        "led" => Ok(Device::Passive(model, &["A", "K"])),
+        "resistor" | "capacitor" | "inductor" => Ok(Device::Passive(model, &["A", "B"])),
+        _ => Err(SimError::UnboundModel),
+    }
+}
+
 pub(super) fn compile(value: &Value, models: &TrustedModelPackage) -> Result<Plan, SimError> {
     if value["instances"].as_array().is_some_and(|items| {
         items.len() > MAX_PACKAGES
@@ -149,39 +280,30 @@ pub(super) fn compile(value: &Value, models: &TrustedModelPackage) -> Result<Pla
     };
     if graph.instances.is_empty()
         || graph.physical.is_some()
-        || graph.controls.iter().flatten().next().is_some()
         || graph.memory.iter().flatten().next().is_some()
         || graph.buses.iter().flatten().next().is_some()
     {
         return Err(SimError::UnsupportedGraphFeature);
     }
-    if !resources.iter().any(|resource| {
-        resource.kind == "library" && resource.id == PACKAGE_ID && resource.sha256 == CATALOG_SHA256
-    }) {
-        return Err(SimError::UnboundModel);
-    }
-
     let mut instances: Vec<_> = graph.instances.iter().collect();
     instances.sort_by(|left, right| left.id.cmp(&right.id));
+    let mut devices = BTreeMap::new();
     let mut pins = BTreeMap::new();
     for instance in &instances {
-        let identity = &instance.component;
-        let model = models.resolve(identity)?;
-        if identity.library.as_ref().is_none_or(|library| {
-            library.id != PACKAGE_ID
-                || library.version != "1.0.0"
-                || library.sha256 != CATALOG_SHA256
-        }) || identity.component_id.as_deref() != Some("hc08")
-            || identity.revision.as_deref() != Some("1")
-            || identity.variant.as_deref() != Some("educational")
-            || model.native_subcircuit() != "EDU_HC08"
-            || model.hardware_model() != Some("SN74HC08N")
-            || model.ports().len() != PIN_NAMES.len()
-        {
+        let library = instance
+            .component
+            .library
+            .as_ref()
+            .ok_or(SimError::UnboundModel)?;
+        if !resources.iter().any(|resource| {
+            resource.kind == "library"
+                && resource.id == library.id
+                && resource.sha256 == library.sha256
+        }) {
             return Err(SimError::UnboundModel);
         }
-        if instance.ports.len() != PIN_NAMES.len()
-            || instance.parameters.iter().flatten().next().is_some()
+        let device = bind(instance, models)?;
+        if instance.ports.len() != device.pins().len()
             || instance
                 .properties_json
                 .as_deref()
@@ -191,11 +313,9 @@ pub(super) fn compile(value: &Value, models: &TrustedModelPackage) -> Result<Pla
         }
         for port in &instance.ports {
             let name = port.id.as_str();
-            let kind = PinKind::from_pin(name);
+            let kind = device.pin(name).ok_or(SimError::UnsupportedGraphFeature)?;
             let (direction, domain) = kind.metadata();
-            if !PIN_NAMES.contains(&name)
-                || model.ports().get(name).map(String::as_str) != Some(name)
-                || port.width != Some(1)
+            if port.width != Some(1)
                 || port.direction.as_deref() != Some(direction)
                 || port.domain.as_deref() != Some(domain)
             {
@@ -203,6 +323,7 @@ pub(super) fn compile(value: &Value, models: &TrustedModelPackage) -> Result<Pla
             }
             pins.insert((instance.id.as_str(), name), Pin { kind, node: None });
         }
+        devices.insert(instance.id.as_str(), device);
     }
 
     let mut nets: Vec<_> = graph.nets.iter().collect();
@@ -223,12 +344,11 @@ pub(super) fn compile(value: &Value, models: &TrustedModelPackage) -> Result<Pla
             node.add(pin.kind)?;
             pin.node = Some(nodes.len());
         }
-        let domain = match node.rail {
-            Some(PinKind::Ground) => "ground",
-            Some(PinKind::Supply) => "power",
-            _ => "digital",
-        };
-        if net.domain.as_deref().is_some_and(|name| name != domain) {
+        if net
+            .domain
+            .as_deref()
+            .is_some_and(|domain| !node.domain(domain))
+        {
             return Err(SimError::UnsupportedGraphFeature);
         }
         nodes.push(node);
@@ -249,6 +369,58 @@ pub(super) fn compile(value: &Value, models: &TrustedModelPackage) -> Result<Pla
         nodes[pin.node.expect("assigned terminal")].drive(pin.kind, level)?;
     }
 
+    let pin_node = |id, pin| pins[&(id, pin)].node.expect("assigned terminal");
+    let mut controls = BTreeMap::new();
+    for setting in graph.controls.iter().flatten() {
+        let enabled = match setting.value.as_str() {
+            "0" => false,
+            "1" => true,
+            _ => return Err(SimError::UnsupportedGraphFeature),
+        };
+        if setting.id != "state" || !matches!(devices[setting.instance.as_str()], Device::Supply(_))
+        {
+            return Err(SimError::UnsupportedGraphFeature);
+        }
+        controls.insert(setting.instance.as_str(), enabled);
+    }
+    let mut authored_return = None;
+    let mut sources = Vec::new();
+    for (&id, device) in &devices {
+        let Device::Supply(volts) = device else {
+            continue;
+        };
+        let plus = pin_node(id, "PLUS");
+        let minus = pin_node(id, "MINUS");
+        if nodes[plus].source
+            || nodes[plus].level.is_some()
+            || authored_return.is_some_and(|prior| prior != minus)
+        {
+            return Err(SimError::UnsupportedGraphFeature);
+        }
+        nodes[plus].source = true;
+        nodes[plus].rail_set = true;
+        nodes[minus].rail_set = true;
+        authored_return = Some(minus);
+        sources.push((plus, controls.get(id).copied().unwrap_or(true), volts));
+    }
+    for (&id, device) in &devices {
+        if matches!(device, Device::Hc08(_, true))
+            && (authored_return != Some(pin_node(id, "7")) || !nodes[pin_node(id, "14")].source)
+        {
+            return Err(SimError::UnsupportedGraphFeature);
+        }
+    }
+    // The authored return is the sole reference within this qualified circuit.
+    // Reject synthetic ground straps alongside it rather than short separate nets.
+    if let Some(reference) = authored_return
+        && nodes
+            .iter()
+            .enumerate()
+            .any(|(index, node)| index != reference && node.rail == Some(PinKind::Ground))
+    {
+        return Err(SimError::UnsupportedGraphFeature);
+    }
+
     let mut deck = String::new();
     let mut native_nodes = Vec::with_capacity(nodes.len());
     for (index, node) in nodes.iter().enumerate() {
@@ -267,28 +439,57 @@ pub(super) fn compile(value: &Value, models: &TrustedModelPackage) -> Result<Pla
             writeln!(deck, "V{number} n{number} 0 {volts}").unwrap();
         }
     }
+    for (index, (plus, enabled, voltage)) in sources.into_iter().enumerate() {
+        let number = native_nodes[plus];
+        if enabled {
+            writeln!(deck, "Vdc{} n{number} 0 {voltage}", index + 1).unwrap();
+        } else {
+            // Give a disconnected output a DC reference without driving the rail.
+            writeln!(deck, "Rdc{} n{number} 0 1e12", index + 1).unwrap();
+        }
+    }
     let mut placements = Vec::with_capacity(instances.len());
     let mut events = BTreeMap::new();
-    for (index, instance) in instances.into_iter().enumerate() {
-        let nodes = PIN_NAMES
+    let mut electrical = BTreeMap::new();
+    for (id, device) in devices {
+        let model = match &device {
+            Device::Hc08(model, _) | Device::Passive(model, _) => *model,
+            Device::Supply(_) => continue,
+        };
+        let terminals = device.pins();
+        if model.ports().len() != terminals.len()
+            || terminals
+                .iter()
+                .any(|pin| !model.ports().contains_key(*pin))
+        {
+            return Err(SimError::UnboundModel);
+        }
+        let nodes: Vec<_> = terminals
             .iter()
-            .map(|&pin| {
-                let terminal = &pins[&(instance.id.as_str(), pin)];
-                native_nodes[terminal.node.expect("assigned terminal")]
-            })
+            .map(|&pin| native_nodes[pin_node(id, pin)])
             .collect();
-        placements.push((HC08_SLOT, nodes));
-        for (gate, pin) in OUTPUT_PINS.iter().enumerate() {
-            events.insert(
-                format!("{}.{}", instance.id, pin),
-                format!("x{}.x{}.dy", index + 1, gate + 1),
-            );
+        placements.push((model.slot()?, nodes));
+        if let Device::Hc08(_, authored) = device {
+            for (gate, pin) in OUTPUT_PINS.iter().enumerate() {
+                let alias = format!("{id}.{pin}");
+                if authored {
+                    electrical.insert(
+                        alias.clone(),
+                        [
+                            native_nodes[pin_node(id, pin)],
+                            native_nodes[pin_node(id, "14")],
+                        ],
+                    );
+                }
+                events.insert(alias, format!("x{}.x{}.dy", placements.len(), gate + 1));
+            }
         }
     }
     Ok(Plan {
         deck,
         placements,
         events,
+        electrical,
     })
 }
 
@@ -346,6 +547,54 @@ mod tests {
         assert!(!plan.deck.contains("u1"));
         assert_eq!(plan.events["u1.3"], "x1.x1.dy");
         assert_eq!(plan.events["u1.8"], "x1.x3.dy");
+
+        let standard = "08a5b3d77ad59fb80e7a26b2f185ea593529b43a3e83be52823a23edfbf99b0f";
+        let library = json!({"id":"cirnet-standard","version":"r1","sha256":standard});
+        let mut authored = graph.clone();
+        authored["provenance"]["resources"][1] =
+            json!({"id":"cirnet-standard","kind":"library","sha256":standard});
+        authored["instances"][0]["component"] = json!({
+            "library":library,"component_id":"TI-SN74HC08N","revision":"r3","variant":"standard"
+        });
+        authored["instances"].as_array_mut().unwrap().push(json!({
+            "id":"supply","component":{"library":library,"component_id":"CIRNET-DC-SUPPLY",
+                "revision":"r1","variant":"standard"},
+            "ports":[{"id":"PLUS","direction":"inout","domain":"power","width":1},
+                     {"id":"MINUS","direction":"inout","domain":"ground","width":1}]
+        }));
+        authored["nets"].as_array_mut().unwrap().extend([
+            json!({"id":"vdd","domain":"power","terminals":[
+                {"instance":"u1","port":"14"},{"instance":"supply","port":"PLUS"}]}),
+            json!({"id":"vss","domain":"ground","terminals":[
+                {"instance":"u1","port":"7"},{"instance":"supply","port":"MINUS"}]}),
+        ]);
+        authored["inputs"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|setting| !matches!(setting["id"].as_str(), Some("7" | "14")));
+        let powered = compile(&authored, &models).unwrap();
+        assert_eq!(powered.placements.len(), 1);
+        assert_eq!(powered.placements[0].1[6], 0);
+        assert!(
+            powered
+                .deck
+                .contains(&format!("Vdc1 n{} 0 5\n", powered.placements[0].1[13]))
+        );
+        authored["controls"] = json!([{"instance":"supply","id":"state","value":"0"}]);
+        assert!(
+            compile(&authored, &models)
+                .unwrap()
+                .deck
+                .contains(" 0 1e12\n")
+        );
+        let wrong_pin = json!("1".repeat(64));
+        authored["provenance"]["resources"][1]["sha256"] = wrong_pin.clone();
+        authored["instances"][0]["component"]["library"]["sha256"] = wrong_pin.clone();
+        authored["instances"][1]["component"]["library"]["sha256"] = wrong_pin;
+        assert!(matches!(
+            compile(&authored, &models),
+            Err(SimError::UnboundModel)
+        ));
 
         let mut projected = graph.clone();
         projected["instances"][0]["properties_json"] =
