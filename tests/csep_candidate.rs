@@ -1,0 +1,267 @@
+use cirnet_hardware_native::simulator::{
+    SimError,
+    csep::{
+        AnalogJob, Analysis, CsepError, CsepWorker, ModelEvent, ModelJob, ModelProfile,
+        Observation, ObservationKind, Placement,
+    },
+};
+use std::{
+    path::PathBuf,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
+
+const DECK: &str = "V1 in 0 9\nR1 in out 1000\nR2 out 0 2000\n";
+const MODEL_DECK: &str = "Vdd n14 0 5\nVa n1 0 5\nVb n2 0 PULSE(0 5 2e-8 1e-9 1e-9 5e-8 1.5e-7)\nRload n3 n5 330\nRpull n3 0 100000";
+const EVENTS: &[&str] = &["x1.x1.dy"];
+const PLACEMENTS: &[Placement<'_>] = &[
+    Placement {
+        model: 1,
+        nodes: &[1, 2, 3, 0, 0, 4, 0, 6, 0, 0, 7, 0, 0, 14],
+    },
+    Placement {
+        model: 2,
+        nodes: &[5, 0],
+    },
+];
+const VOLTAGES: &[Observation<'_>] = &[
+    Observation {
+        kind: ObservationKind::Voltage,
+        name: "n3",
+    },
+    Observation {
+        kind: ObservationKind::Voltage,
+        name: "n5",
+    },
+];
+const CATALOG_PIN: &str = "88104d725c99feaa97377c2b088fc6ba71347ed9557e484ecb6202a030c19e6a";
+const BINDINGS_PIN: &str = "5e0a62f2216612dd14c967c38a8674ca91814d6074f52422cd971ae10b818405";
+
+fn paths() -> (PathBuf, String, PathBuf, String) {
+    (
+        std::env::var_os("CIRNET_NHSPICE_WORKER")
+            .expect("selected worker")
+            .into(),
+        std::env::var("CIRNET_NHSPICE_WORKER_SHA256").expect("worker digest"),
+        std::env::var_os("CIRNET_NHSPICE_NATIVE")
+            .expect("selected sibling native library")
+            .into(),
+        std::env::var("CIRNET_NHSPICE_NATIVE_SHA256").expect("native digest"),
+    )
+}
+
+fn worker_with_models() -> CsepWorker {
+    let (worker, worker_hash, native, native_hash) = paths();
+    CsepWorker::new(worker, &worker_hash, native, &native_hash)
+        .unwrap()
+        .with_models(ModelProfile {
+            root: std::env::var_os("CIRNET_NHSPICE_MODELS")
+                .expect("selected model package")
+                .into(),
+            catalog_sha256: CATALOG_PIN.into(),
+            bindings_sha256: BINDINGS_PIN.into(),
+            module: std::env::var_os("CIRNET_NHSPICE_CODE_MODEL")
+                .expect("selected code model")
+                .into(),
+            module_sha256: std::env::var("CIRNET_NHSPICE_CODE_MODEL_SHA256")
+                .expect("code model digest"),
+            numerical: None,
+        })
+        .unwrap()
+}
+
+fn model_job<'a>(channels: &'a [Observation<'a>], run_id: u64, stop: f64) -> ModelJob<'a> {
+    ModelJob {
+        run_id,
+        generation: 17,
+        deck: MODEL_DECK,
+        sample_limit: 65_000,
+        event_limit: 512,
+        analysis: Analysis::Transient { step: 0.2e-9, stop },
+        channels,
+        event_names: EVENTS,
+        placements: PLACEMENTS,
+    }
+}
+
+fn assert_timeline(events: &[ModelEvent]) {
+    let expected = [
+        (0.0, 0),
+        (29.5e-9, 2),
+        (29.85e-9, 1),
+        (80.5e-9, 2),
+        (80.85e-9, 0),
+    ];
+    assert_eq!(events.len(), expected.len());
+    for (event, (seconds, state)) in events.iter().zip(expected) {
+        assert_eq!((event.channel, event.state, event.strength), (0, state, 0));
+        assert!((event.seconds - seconds).abs() <= 0.03e-9);
+    }
+}
+
+#[test]
+#[ignore = "requires a hash-pinned NHSPICE worker, native library and model package"]
+fn model_candidate_streams_digital_and_mixed_signal() {
+    let worker = worker_with_models();
+    let stop = AtomicBool::new(false);
+    let mut events = Vec::new();
+    let completion = worker
+        .run_models(
+            model_job(&[], 51, 120e-9),
+            Duration::from_secs(5),
+            &stop,
+            |_| panic!("Digital capture must not contain analog rows"),
+            |chunk| {
+                assert!(events.len() + chunk.len() <= 512);
+                events.extend_from_slice(chunk);
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!((completion.sample_count, completion.event_count), (0, 5));
+    assert_timeline(&events);
+
+    let mut rows = Vec::new();
+    events.clear();
+    let completion = worker
+        .run_models(
+            model_job(VOLTAGES, 52, 120e-9),
+            Duration::from_secs(5),
+            &stop,
+            |chunk| {
+                assert!(rows.len() + chunk.len() <= 1024);
+                for row in chunk {
+                    assert_eq!(row.values.len(), 2);
+                    assert_eq!((row.values[0].1, row.values[1].1), (0.0, 0.0));
+                    rows.push((row.seconds, row.values[0].0, row.values[1].0));
+                }
+                Ok(())
+            },
+            |chunk| {
+                assert!(events.len() + chunk.len() <= 512);
+                events.extend_from_slice(chunk);
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(completion.sample_count as usize, rows.len());
+    assert_eq!(completion.event_count, 5);
+    assert!(rows.len() > 64);
+    assert!(rows.windows(2).all(|pair| pair[0].0 < pair[1].0));
+    assert!((rows.last().unwrap().0 - 120e-9).abs() < 1e-14);
+    assert_timeline(&events);
+    for (time, is_lit) in [(10e-9, false), (50e-9, true), (100e-9, false)] {
+        let &(seconds, output, anode) = rows
+            .iter()
+            .min_by(|left, right| (left.0 - time).abs().total_cmp(&(right.0 - time).abs()))
+            .unwrap();
+        assert!((seconds - time).abs() <= 0.21e-9);
+        if is_lit {
+            assert!((1.5..2.5).contains(&anode));
+            let current = (output - anode) / 330.0;
+            assert!((0.007..0.010).contains(&current));
+        } else {
+            assert!(output.abs() < 1e-3 && anode.abs() < 1e-3);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a hash-pinned NHSPICE worker, native library and model package"]
+fn stop_after_provisional_model_events_fences_the_capture() {
+    let worker = worker_with_models();
+    let stop = AtomicBool::new(false);
+    let mut provisional_events = 0;
+    let result = worker.run_models(
+        model_job(VOLTAGES, 53, 10e-6),
+        Duration::from_secs(5),
+        &stop,
+        |_| Ok(()),
+        |events| {
+            provisional_events += events.len();
+            stop.store(true, Ordering::Release);
+            Ok(())
+        },
+    );
+    assert!(provisional_events > 0);
+    assert!(matches!(
+        result,
+        Err(CsepError::Hardware(SimError::Cancelled))
+    ));
+}
+
+#[test]
+#[ignore = "requires a hash-pinned NHSPICE CSEP worker and sibling native library"]
+fn stop_after_provisional_samples_fences_the_candidate_result() {
+    let (worker, worker_hash, native, native_hash) = paths();
+    let worker = CsepWorker::new(worker, &worker_hash, native, &native_hash).unwrap();
+    let mut provisional_samples = 0;
+    let stop = AtomicBool::new(false);
+    let job = AnalogJob {
+        run_id: 43,
+        generation: 44,
+        deck: "V1 in 0 PULSE(0 1 0 1e-9 1e-9 0.01 0.02)\nR1 in out 1000\nC1 out 0 1e-6\n",
+        node: "out",
+        sample_limit: 4_096,
+        analysis: Analysis::Transient {
+            step: 1.0e-6,
+            stop: 1.0e-3,
+        },
+    };
+    let result = worker.run_analog(job, Duration::from_secs(5), &stop, |samples| {
+        provisional_samples += samples.len();
+        stop.store(true, Ordering::Release);
+        Ok(())
+    });
+    assert!(provisional_samples > 0);
+    assert_eq!(result, Err(CsepError::Hardware(SimError::Cancelled)));
+}
+
+#[test]
+#[ignore = "requires a hash-pinned NHSPICE CSEP worker and sibling native library"]
+fn csep_analog_candidate_streams_a_real_operating_point() {
+    let (worker, worker_hash, native, native_hash) = paths();
+    assert!(matches!(
+        CsepWorker::new(
+            worker.clone(),
+            &"0".repeat(64),
+            native.clone(),
+            &native_hash
+        ),
+        Err(SimError::BackendIdentityMismatch)
+    ));
+    assert!(matches!(
+        CsepWorker::new(
+            worker.clone(),
+            &worker_hash,
+            native.clone(),
+            &"0".repeat(64)
+        ),
+        Err(SimError::BackendIdentityMismatch)
+    ));
+    let worker = CsepWorker::new(worker, &worker_hash, native, &native_hash).unwrap();
+    let mut samples = Vec::new();
+    let job = AnalogJob {
+        run_id: 31,
+        generation: 42,
+        deck: DECK,
+        node: "out",
+        sample_limit: 16,
+        analysis: Analysis::OperatingPoint,
+    };
+    let completion = worker
+        .run_analog(
+            job,
+            Duration::from_secs(5),
+            &AtomicBool::new(false),
+            |chunk| {
+                samples.extend_from_slice(chunk);
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(completion.sample_count, 1);
+    assert_eq!(samples.len(), 1);
+    assert_eq!(samples[0].seconds, 0.0);
+    assert!((samples[0].volts - 6.0).abs() < 1e-9);
+}

@@ -14,3 +14,35 @@ mô hình Simulator có sẵn. Đối tượng `ports` ánh xạ tên chân củ
 trong tài liệu gốc. Giữ nguyên byte của tệp cùng các artifact trạm, worker và
 danh mục đã chọn. Cả thực thi và xem trước đều dùng ánh xạ này để phân giải
 các linh kiện trong tài liệu gốc.
+
+## Bật chế độ thử nghiệm NHSPICE
+
+Dùng bản dựng Hardware từ mã nguồn để chạy fixture 74HC08 giáo dục trên trạm
+ảo. Chọn worker NHSPICE có hỗ trợ model, thư viện native đi kèm, `digital.cm`
+và đúng phiên bản
+[gói model giáo dục 1.0.0](https://github.com/cirnetlab/cirnet-models-library/tree/dcb23cf1f5577eec571693a6913f43e98c0da511/packages/nhspice-educational/1.0.0).
+Lấy riêng các artifact này và dùng các giá trị SHA-256 đã được duyệt cho bộ
+artifact được chọn.
+
+Giữ `CIRNET_CONTRACTS_ROOT` và đặt các biến môi trường sau trước khi khởi động
+Hardware bằng lệnh ở trên.
+
+| Biến | Giá trị |
+| --- | --- |
+| `CIRNET_SIMULATION_BACKEND` | `nhspice-candidate` |
+| `CIRNET_NHSPICE_WORKER` | Đường dẫn tuyệt đối tới tệp thực thi `nhspice-worker` đã chọn. |
+| `CIRNET_NHSPICE_WORKER_SHA256` | SHA-256 của tệp thực thi. |
+| `CIRNET_NHSPICE_NATIVE` | Đường dẫn tuyệt đối tới `ngspice.dll` trên Windows hoặc `libngspice.so.0` trên Linux, trong cùng thư mục với worker. |
+| `CIRNET_NHSPICE_NATIVE_SHA256` | SHA-256 của thư viện. |
+| `CIRNET_NHSPICE_MODELS` | Đường dẫn tuyệt đối tới thư mục gói model chứa `catalog.json`, `bindings.json` và `models/`. |
+| `CIRNET_NHSPICE_CATALOG_SHA256` | SHA-256 viết thường của `catalog.json`. |
+| `CIRNET_NHSPICE_BINDINGS_SHA256` | SHA-256 viết thường của `bindings.json`. |
+| `CIRNET_NHSPICE_CODE_MODEL` | Đường dẫn tuyệt đối tới tệp `digital.cm` đã chọn. |
+| `CIRNET_NHSPICE_CODE_MODEL_SHA256` | SHA-256 của code model. |
+
+Chế độ thử nghiệm nhận đúng định danh HC08 giáo dục với đầu vào tĩnh, nguồn
+5 V và nối đất được khai báo rõ trong fixture. Trạm ảo ghi đầu ra HC08 dưới dạng
+sự kiện số NCAP1. Việc phân phối theo gói, cô lập ở cấp hệ điều hành cho môi
+trường production và chọn model từ thư viện dự án vẫn đang chờ hoàn thiện. Để
+quay lại đường chạy CNP mặc định, bỏ `CIRNET_SIMULATION_BACKEND` hoặc đặt giá trị
+`cpp` và chọn worker C++ như hướng dẫn ở trên.

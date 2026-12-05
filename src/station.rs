@@ -52,7 +52,7 @@ pub enum Operation {
     Reset,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Outcome {
     pub accepted: bool,
     pub code: Code,
@@ -132,8 +132,26 @@ struct SessionState {
     generation: u64,
     compiled: Option<CompiledPlan>,
     preparation: Option<Preparation>,
-    capture: Option<Arc<Value>>,
+    capture: Option<Arc<CompleteCapture>>,
     job: Option<Arc<Job>>,
+}
+
+enum CompleteCapture {
+    Legacy(Value),
+    Encoded(Outcome),
+}
+
+impl CompleteCapture {
+    fn read(&self, state: State) -> Result<Outcome, Code> {
+        match self {
+            Self::Legacy(capture) => encode_capture(state, capture),
+            Self::Encoded(outcome) => {
+                let mut outcome = outcome.clone();
+                outcome.state = state.wire();
+                Ok(outcome)
+            }
+        }
+    }
 }
 
 impl SessionState {
@@ -319,7 +337,7 @@ impl StationHub {
                         .map_err(|_| Code::HardwareUnavailable)?;
                     spawn_blocking(move || {
                         let _lane = lane;
-                        encode_capture(state, &capture)
+                        capture.read(state)
                     })
                     .await
                     .map_err(|_| Code::DriverError)?
@@ -505,6 +523,7 @@ impl StationHub {
         }
         let preparation = inner.preparation.as_ref().ok_or(Code::InvalidState)?;
         let (capture, vectors, clock) = preparation.run_input()?;
+        let aliases = preparation.aliases.clone();
         let compiled = inner.compiled.clone().ok_or(Code::InvalidState)?;
         let permit = self
             .run_slots
@@ -528,8 +547,20 @@ impl StationHub {
                     &json!({}),
                     &job.cancel,
                 )
-                .map_err(|error| error.code());
-            let cleanup = if result == Err("SAFE_STATE_FAILED") {
+                .map_err(WorkFailure::Simulation)
+                .and_then(|mut capture| {
+                    restore_aliases(&aliases, &mut capture).map_err(WorkFailure::Capture)?;
+                    if compiled.uses_csep() {
+                        return encode_capture(State::Capturing, &capture)
+                            .map(CompleteCapture::Encoded)
+                            .map_err(WorkFailure::Capture);
+                    }
+                    Ok(CompleteCapture::Legacy(capture))
+                });
+            let cleanup = if matches!(
+                result,
+                Err(WorkFailure::Simulation(SimError::SafeStateFailed))
+            ) {
                 Cleanup::Unconfirmed
             } else {
                 Cleanup::Reaped
@@ -566,11 +597,11 @@ impl StationHub {
                 None
             }
         };
-        if let Some(job) = job {
-            if let Err(error) = job.wait_for_cleanup(STOP_TIMEOUT).await {
-                lock(&session.state).status = State::Fault;
-                return Err(error);
-            }
+        if let Some(job) = job
+            && let Err(error) = job.wait_for_cleanup(STOP_TIMEOUT).await
+        {
+            lock(&session.state).status = State::Fault;
+            return Err(error);
         }
         let mut inner = lock(&session.state);
         inner.job = None;
@@ -621,7 +652,12 @@ impl StationHub {
     }
 }
 
-type WorkResult = Result<Value, &'static str>;
+enum WorkFailure {
+    Simulation(SimError),
+    Capture(Code),
+}
+
+type WorkResult = Result<CompleteCapture, WorkFailure>;
 
 struct StartWait {
     session: Arc<Session>,
@@ -647,11 +683,14 @@ impl StartWait {
         if !state.current_job(self.generation, &self.job) {
             return Err(Code::InvalidState);
         }
-        let mut capture = match result {
+        let capture = match result {
             Ok(Ok(Ok(capture))) => capture,
             Ok(Ok(Err(error))) => {
                 state.status = State::Fault;
-                return Err(worker_code(error));
+                return Err(match error {
+                    WorkFailure::Simulation(error) => worker_code(error),
+                    WorkFailure::Capture(code) => code,
+                });
             }
             Ok(Err(_)) => {
                 state.status = State::Fault;
@@ -663,10 +702,6 @@ impl StartWait {
                 return Err(Code::Timeout);
             }
         };
-        if let Err(error) = restore_aliases(&state, &mut capture) {
-            state.status = State::Fault;
-            return Err(error);
-        }
         state.capture = Some(Arc::new(capture));
         state.job = None;
         Ok(Outcome::success(state.status))
@@ -688,8 +723,7 @@ impl Drop for StartWait {
     }
 }
 
-fn restore_aliases(state: &SessionState, capture: &mut Value) -> Result<(), Code> {
-    let aliases = &state.preparation.as_ref().ok_or(Code::DriverError)?.aliases;
+fn restore_aliases(aliases: &[(String, String)], capture: &mut Value) -> Result<(), Code> {
     for sample in capture["samples"].as_array_mut().ok_or(Code::DriverError)? {
         let port = sample["signal"].as_str().ok_or(Code::DriverError)?;
         if let Some((alias, _)) = aliases.iter().rev().find(|(_, value)| value == port) {
@@ -699,13 +733,13 @@ fn restore_aliases(state: &SessionState, capture: &mut Value) -> Result<(), Code
     Ok(())
 }
 
-fn worker_code(error: &str) -> Code {
+fn worker_code(error: SimError) -> Code {
     match error {
-        "BACKEND_UNAVAILABLE" => Code::HardwareUnavailable,
-        "DRIVER_ERROR" | "SAFE_STATE_FAILED" => Code::DriverError,
-        "PROTOCOL_MISMATCH" => Code::ProtocolMismatch,
-        "RESOURCE_CONFLICT" => Code::ResourceConflict,
-        "TIMEOUT" => Code::Timeout,
+        SimError::BackendUnavailable => Code::HardwareUnavailable,
+        SimError::DriverError | SimError::SafeStateFailed => Code::DriverError,
+        SimError::ProtocolMismatch => Code::ProtocolMismatch,
+        SimError::ResourceConflict => Code::ResourceConflict,
+        SimError::Timeout => Code::Timeout,
         _ => Code::Unexecutable,
     }
 }
@@ -767,7 +801,7 @@ fn plan_aliases(plan: &Value, compiled: &CompiledPlan) -> Result<Vec<(String, St
     Ok(aliases)
 }
 
-fn capture_snapshot(session: &Session) -> (State, Option<Arc<Value>>) {
+fn capture_snapshot(session: &Session) -> (State, Option<Arc<CompleteCapture>>) {
     let mut inner = lock(&session.state);
     if inner.capture.is_some() && inner.status == State::Running {
         inner.status = State::Capturing;

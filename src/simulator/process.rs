@@ -15,8 +15,8 @@ use std::{
 };
 
 // Cancellation can cross both the reply wait and the bounded process reap.
-const POLL: Duration = Duration::from_millis(2);
-const REAP_TIMEOUT: Duration = Duration::from_secs(1);
+pub(super) const POLL: Duration = Duration::from_millis(2);
+pub(super) const REAP_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_REPLY: usize = 25 + 100_000 * 13 + 8 + 131_072 * 10;
 
 #[derive(Clone)]
@@ -27,6 +27,10 @@ pub(super) struct Worker {
 
 impl Worker {
     pub(super) fn new(executable: PathBuf, sha256: &str) -> Result<Self, SimError> {
+        Self::new_pinned(executable, sha256).map_err(|_| SimError::BackendUnavailable)
+    }
+
+    pub(super) fn new_pinned(executable: PathBuf, sha256: &str) -> Result<Self, SimError> {
         if !executable.is_absolute()
             || sha256.len() != 64
             || !sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
@@ -40,11 +44,20 @@ impl Worker {
             executable,
             sha256: sha256.to_ascii_lowercase(),
         };
-        worker.verify()?;
+        worker.verify_identity()?;
         Ok(worker)
     }
 
     fn verify(&self) -> Result<(), SimError> {
+        self.verify_identity()
+            .map_err(|_| SimError::BackendUnavailable)
+    }
+
+    pub(super) fn executable(&self) -> &Path {
+        &self.executable
+    }
+
+    pub(super) fn verify_identity(&self) -> Result<(), SimError> {
         let mut binary = BufReader::new(open_file(&self.executable)?);
         let mut hasher = Sha256::new();
         let mut bytes = [0_u8; 16 * 1024];
@@ -58,7 +71,7 @@ impl Worker {
             hasher.update(&bytes[..length]);
         }
         if format!("{:x}", hasher.finalize()) != self.sha256 {
-            return Err(SimError::BackendUnavailable);
+            return Err(SimError::BackendIdentityMismatch);
         }
         Ok(())
     }
@@ -153,33 +166,7 @@ impl Connection {
     fn close(&mut self) -> Result<(), SimError> {
         self.requests.take();
         let deadline = Instant::now() + REAP_TIMEOUT;
-        if self
-            .child
-            .try_wait()
-            .map_err(|_| SimError::SafeStateFailed)?
-            .is_none()
-        {
-            if self.child.kill().is_err()
-                && self
-                    .child
-                    .try_wait()
-                    .map_err(|_| SimError::SafeStateFailed)?
-                    .is_none()
-            {
-                return Err(SimError::SafeStateFailed);
-            }
-            while self
-                .child
-                .try_wait()
-                .map_err(|_| SimError::SafeStateFailed)?
-                .is_none()
-            {
-                if Instant::now() >= deadline {
-                    return Err(SimError::SafeStateFailed);
-                }
-                thread::sleep(POLL);
-            }
-        }
+        terminate_child(&mut self.child, deadline)?;
         if let Some(io) = self.io.as_ref() {
             while !io.is_finished() {
                 if Instant::now() >= deadline {
@@ -193,6 +180,23 @@ impl Connection {
         }
         Ok(())
     }
+}
+
+pub(super) fn terminate_child(child: &mut Child, deadline: Instant) -> Result<(), SimError> {
+    let try_wait = |child: &mut Child| child.try_wait().map_err(|_| SimError::SafeStateFailed);
+    if try_wait(child)?.is_some() {
+        return Ok(());
+    }
+    if child.kill().is_err() && try_wait(child)?.is_none() {
+        return Err(SimError::SafeStateFailed);
+    }
+    while try_wait(child)?.is_none() {
+        if Instant::now() >= deadline {
+            return Err(SimError::SafeStateFailed);
+        }
+        thread::sleep(POLL);
+    }
+    Ok(())
 }
 
 impl Drop for Connection {

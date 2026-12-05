@@ -104,7 +104,7 @@ fn levels(plan: &Plan, value: &Value) -> Result<BTreeMap<String, u8>, SimError> 
         .collect()
 }
 
-fn transport_integer(value: &Value) -> Option<u64> {
+pub(super) fn transport_integer(value: &Value) -> Option<u64> {
     value.as_u64().or_else(|| {
         value
             .as_f64()

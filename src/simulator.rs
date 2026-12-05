@@ -1,6 +1,9 @@
-//! Supervise the pinned CNP1/CNP2 Simulator process on private pipes.
+//! Compile circuit plans and supervise the selected simulation backend.
 
 mod compiler;
+pub mod csep;
+mod csep_plan;
+mod csep_station;
 mod native_models;
 mod physical;
 mod process;
@@ -8,6 +11,7 @@ mod protocol;
 
 use cirnet_contracts_native::validation::Registry;
 use compiler::{Catalog, Plan};
+pub use native_models::{TrustedModel, TrustedModelPackage};
 use process::{Pool, Worker};
 use protocol::Inputs;
 use serde_json::{Value, json};
@@ -38,6 +42,8 @@ pub enum SimError {
     EventLimit,
     GraphLimit,
     MixedSignalUnavailable,
+    Singular,
+    NonConvergent,
     UnboundModel,
     UnsupportedGraphFeature,
     NotImplemented,
@@ -60,6 +66,8 @@ impl SimError {
             Self::EventLimit => "EVENT_LIMIT",
             Self::GraphLimit => "GRAPH_LIMIT",
             Self::MixedSignalUnavailable => "MIXED_SIGNAL_UNAVAILABLE",
+            Self::Singular => "SINGULAR_MATRIX",
+            Self::NonConvergent => "NONCONVERGENT",
             Self::UnboundModel => "UNBOUND_NATIVE_MODEL",
             Self::UnsupportedGraphFeature => "UNSUPPORTED_GRAPH_FEATURE",
             Self::NotImplemented => "NOT_IMPLEMENTED",
@@ -84,19 +92,42 @@ impl std::error::Error for SimError {}
 pub struct CompiledPlan {
     owner: u64,
     generation: u64,
-    plan: Arc<Plan>,
+    plan: BackendPlan,
 }
 
 impl CompiledPlan {
-    pub fn has_endpoint(&self, name: &str) -> bool {
-        self.plan.ids.contains_key(name)
+    pub(crate) fn uses_csep(&self) -> bool {
+        matches!(&self.plan, BackendPlan::Csep(_))
     }
+
+    pub fn has_endpoint(&self, name: &str) -> bool {
+        match &self.plan {
+            BackendPlan::Legacy(plan) => plan.ids.contains_key(name),
+            BackendPlan::Csep(plan) => plan.events.contains_key(name),
+        }
+    }
+}
+
+#[derive(Clone)]
+enum BackendPlan {
+    Legacy(Arc<Plan>),
+    Csep(Arc<csep_plan::Plan>),
+}
+
+enum Backend {
+    Legacy {
+        worker: Worker,
+        catalog: Catalog,
+    },
+    Csep {
+        worker: csep::CsepWorker,
+        models: TrustedModelPackage,
+    },
 }
 
 pub struct Simulator {
     identity: u64,
-    worker: Worker,
-    catalog: Catalog,
+    backend: Backend,
     registry: Arc<Registry>,
     run: Pool,
     preview: Pool,
@@ -111,13 +142,38 @@ impl Simulator {
         contracts_root: &Path,
         registry: Arc<Registry>,
     ) -> Result<Self, SimError> {
+        Self::with_backend(
+            slots,
+            registry,
+            Backend::Legacy {
+                worker: Worker::new(worker, sha256)?,
+                catalog: Catalog::load(contracts_root)?,
+            },
+        )
+    }
+
+    pub fn new_csep_candidate(
+        worker: csep::CsepWorker,
+        slots: usize,
+        _contracts_root: &Path,
+        registry: Arc<Registry>,
+    ) -> Result<Self, SimError> {
+        let models = worker.model_package()?;
+        worker.check_model_profile(PREVIEW_TIMEOUT)?;
+        Self::with_backend(slots, registry, Backend::Csep { worker, models })
+    }
+
+    fn with_backend(
+        slots: usize,
+        registry: Arc<Registry>,
+        backend: Backend,
+    ) -> Result<Self, SimError> {
         if !(1..=128).contains(&slots) {
             return Err(SimError::ResourceConflict);
         }
         Ok(Self {
             identity: NEXT_ID.fetch_add(1, Ordering::Relaxed),
-            worker: Worker::new(worker, sha256)?,
-            catalog: Catalog::load(contracts_root)?,
+            backend,
             registry,
             run: Pool::new(slots),
             preview: Pool::new(1),
@@ -126,7 +182,10 @@ impl Simulator {
     }
 
     pub fn with_native_model_bindings(mut self, path: &Path, sha256: &str) -> Result<Self, String> {
-        self.catalog.load_native_models(path, sha256)?;
+        let Backend::Legacy { catalog, .. } = &mut self.backend else {
+            return Err("Select CSEP model bindings through the trusted model package".into());
+        };
+        catalog.load_native_models(path, sha256)?;
         self.identity = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         Ok(self)
     }
@@ -135,10 +194,18 @@ impl Simulator {
         if self.closed.load(Ordering::Acquire) {
             return Err(SimError::BackendUnavailable);
         }
+        let plan = match &self.backend {
+            Backend::Legacy { catalog, .. } => {
+                BackendPlan::Legacy(Arc::new(compiler::compile(graph, catalog, preview)?))
+            }
+            Backend::Csep { models, .. } => {
+                BackendPlan::Csep(Arc::new(csep_plan::compile(graph, models)?))
+            }
+        };
         Ok(CompiledPlan {
             owner: self.identity,
             generation: NEXT_ID.fetch_add(1, Ordering::Relaxed),
-            plan: Arc::new(compiler::compile(graph, &self.catalog, preview)?),
+            plan,
         })
     }
 
@@ -190,19 +257,40 @@ impl Simulator {
         };
         pool.with_lane(|lane| {
             let request_id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let (worker, plan) = match (&self.backend, &compiled.plan) {
+                (Backend::Legacy { worker, .. }, BackendPlan::Legacy(plan)) => (worker, plan),
+                (Backend::Csep { worker, .. }, BackendPlan::Csep(plan)) => {
+                    let output = csep_station::execute(
+                        worker,
+                        plan,
+                        &self.registry,
+                        &input,
+                        (request_id, compiled.generation),
+                        timeout,
+                        cancel,
+                    )?;
+                    if cancel.load(Ordering::Acquire) {
+                        return Err(SimError::Cancelled);
+                    }
+                    if self.closed.load(Ordering::Acquire) {
+                        return Err(SimError::BackendUnavailable);
+                    }
+                    return Ok(output);
+                }
+                _ => return Err(SimError::BackendIdentityMismatch),
+            };
             let request = protocol::request(
-                &compiled.plan,
+                plan,
                 &self.registry,
                 &input,
                 compiled.generation,
                 request_id,
                 cancel,
             )?;
-            let response =
-                lane.exchange(&self.worker, request.frame, timeout, cancel, &self.closed)?;
+            let response = lane.exchange(worker, request.frame, timeout, cancel, &self.closed)?;
             let result = protocol::reply(
                 &response,
-                &compiled.plan,
+                plan,
                 compiled.generation,
                 request_id,
                 request.duration,
@@ -228,7 +316,10 @@ impl Simulator {
     pub fn prepare_preview(&self) -> Result<(), SimError> {
         // Create the verified process before the timed exchange. The empty graph
         // prepares the preview validators and proves that the child can reply.
-        self.preview.with_lane(|lane| lane.connect(&self.worker))?;
+        let Backend::Legacy { worker, .. } = &self.backend else {
+            return Ok(());
+        };
+        self.preview.with_lane(|lane| lane.connect(worker))?;
         self.preview(&json!({
             "schema_version": "1.3",
             "circuit_id": "preview-readiness",
@@ -260,7 +351,7 @@ impl Simulator {
             .as_array()
             .cloned()
             .unwrap_or_default();
-        if !plan.plan.clocks.is_empty() {
+        if matches!(&plan.plan, BackendPlan::Legacy(plan) if !plan.clocks.is_empty()) {
             diagnostics.push(json!(HELD_CLOCK));
         }
         Ok(json!({
@@ -274,6 +365,10 @@ impl Simulator {
         self.closed.store(true, Ordering::Release);
         let run = self.run.close();
         let preview = self.preview.close();
-        run.and(preview)
+        run.and(preview)?;
+        match &self.backend {
+            Backend::Legacy { .. } => Ok(()),
+            Backend::Csep { worker, .. } => worker.ensure_available(),
+        }
     }
 }
